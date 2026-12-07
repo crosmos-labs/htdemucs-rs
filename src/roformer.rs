@@ -45,7 +45,7 @@ use realfft::RealFftPlanner;
 use realfft::num_complex::Complex;
 use serde::Deserialize;
 
-use crate::ops::{add_assign, exp_g, gelu1_g, sgemm_par, sigmoid_g, simd_fn, MulAdd, SendPtr};
+use crate::ops::{add_assign, exp_g, sgemm_par, sigmoid_g, simd_fn, MulAdd, SendPtr};
 use crate::tensor::Tensor;
 use crate::weights::SafeTensors;
 use crate::Tracer;
@@ -356,23 +356,10 @@ impl Spec {
     }
 }
 
-simd_fn! {
 /// RMSNorm of one row (F.normalize(x) * scale * gamma) into `o`.
+#[inline]
 pub fn rms_norm_row(x: &[f32], o: &mut [f32], scale: f32, gamma: &[f32]) {
-    let mut acc = [0f64; 8];
-    let chunks = x.chunks_exact(8);
-    let rest = chunks.remainder();
-    for c in chunks {
-        for i in 0..8 {
-            acc[i] += c[i] as f64 * c[i] as f64;
-        }
-    }
-    let ss = acc.iter().sum::<f64>() + rest.iter().map(|&v| v as f64 * v as f64).sum::<f64>();
-    let n = (ss.sqrt() as f32).max(1e-12);
-    for i in 0..x.len() {
-        o[i] = (x[i] / n) * scale * gamma[i];
-    }
-}
+    crate::simd::rms_norm_row(x, o, scale, gamma);
 }
 
 /// tanh in f32 (Cephes tanhf: odd polynomial below 0.625, 1 - 2 / (e^2|x| + 1) above), branch-free.
@@ -390,22 +377,16 @@ pub fn tanh_g<F: MulAdd>(x: f32) -> f32 {
     if a < 0.625 { small } else { big }
 }
 
-simd_fn! {
 /// v = tanh(v + b), one row.
+#[inline]
 fn bias_tanh_row(v: &mut [f32], b: &[f32]) {
-    for i in 0..v.len() {
-        v[i] = tanh_g::<F>(v[i] + b[i]);
-    }
-}
+    crate::simd::bias_tanh_row(v, b);
 }
 
-simd_fn! {
 /// v = GELU(v + b), one row.
+#[inline]
 fn bias_gelu_row(v: &mut [f32], b: &[f32]) {
-    for i in 0..v.len() {
-        v[i] = gelu1_g::<F>(v[i] + b[i]);
-    }
-}
+    crate::simd::bias_gelu_row(v, b);
 }
 
 simd_fn! {
@@ -417,42 +398,16 @@ fn residual_bias_row(x: &mut [f32], o: &[f32], b: &[f32]) {
 }
 }
 
-simd_fn! {
 /// GLU of (a + ba, g + bg): o = (a + ba) * sigmoid(g + bg).
+#[inline]
 fn glu_bias_row(o: &mut [f32], a: &[f32], g: &[f32], ba: &[f32], bg: &[f32]) {
-    for i in 0..o.len() {
-        o[i] = (a[i] + ba[i]) * sigmoid_g::<F>(g[i] + bg[i]);
-    }
-}
+    crate::simd::glu_bias_row(o, a, g, ba, bg);
 }
 
-simd_fn! {
-/// exp(scale * row - max) in place (weights below e^-40 set to 0, as ops::softmax_row: they
-/// cannot change a float32 sum and would only cost subnormal arithmetic later), returning
-/// 1 / their sum: the caller scales the attention output row instead of the weights (one pass
-/// fewer; PyTorch's CPU flash attention also normalises at the end).
+/// exp(scale * row - max) in place (weights below e^-40 set to 0), returning 1 / sum.
+#[inline]
 fn softmax_unnorm(row: &mut [f32], scale: f32) -> f32 {
-    // Three simple passes (max, exp, sum): plain loops that the loop vectoriser handles fully;
-    // fusing exp and the f64 sum into one 8-lane loop left the exp scalar on x86-64.
-    let mut m8 = [f32::NEG_INFINITY; 8];
-    let chunks = row.chunks_exact(8);
-    for &s in chunks.remainder() {
-        m8[0] = m8[0].max(s);
-    }
-    for c in chunks {
-        for i in 0..8 {
-            m8[i] = m8[i].max(c[i]);
-        }
-    }
-    let mx = m8.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) * scale;
-    for v in row.iter_mut() {
-        let x = *v * scale - mx;
-        // exp of the clamped value: every lane computes exp, and far below -40 it would give
-        // subnormals (microcode assists); those lanes are 0 anyway.
-        *v = if x < -40.0 { 0.0 } else { exp_g::<F>(x.max(-40.0)) };
-    }
-    (1.0 / crate::ops::sum64(row)) as f32
-}
+    crate::simd::softmax_unnorm(row, scale)
 }
 
 simd_fn! {
@@ -507,19 +462,10 @@ impl Rope {
     }
 }
 
-simd_fn! {
-/// One row's heads rotated (see `Rope::apply`): pairs (a, b) -> (a c - b s, b c + a s), each
-/// product rounded, as torch's t * cos + rotate_half(t) * sin.
+/// One row's heads rotated (see `Rope::apply`): pairs (a, b) -> (a c - b s, b c + a s).
+#[inline]
 fn rope_row(x: &mut [f32], c: &[f32], s: &[f32]) {
-    let h = c.len();
-    for head in x.chunks_exact_mut(2 * h) {
-        for ((pr, &ci), &si) in head.chunks_exact_mut(2).zip(c).zip(s) {
-            let (a, b) = (pr[0], pr[1]);
-            pr[0] = a * ci + -b * si;
-            pr[1] = b * ci + a * si;
-        }
-    }
-}
+    crate::simd::rope_row(x, c, s);
 }
 
 /// One `Transformer` of depth 1: Attention (RMSNorm, qkv, rotary, attention, gates, to_out),

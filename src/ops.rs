@@ -1111,12 +1111,9 @@ pub fn gelu(x: &mut [f32]) {
     x.par_chunks_mut(8192).for_each(gelu_slice);
 }
 
-simd_fn! {
+#[inline]
 pub fn gelu_slice(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        *v = gelu1_g::<F>(*v);
-    }
-}
+    crate::simd::gelu_slice(x);
 }
 
 #[inline(always)]
@@ -1184,13 +1181,10 @@ pub fn add_assign(dst: &mut [f32], src: &[f32]) {
 }
 }
 
-simd_fn! {
 /// v = GELU(v + b) over a slice.
+#[inline]
 fn bias_gelu_slice(x: &mut [f32], b: f32) {
-    for v in x.iter_mut() {
-        *v = gelu1_g::<F>(*v + b);
-    }
-}
+    crate::simd::bias_gelu_slice(x, b);
 }
 
 /// x[c, ...] = GELU(x[c, ...] + b[c]) - a convolution's bias and the GELU after it, one pass.
@@ -1246,35 +1240,10 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, heads: usize) -> Tensor {
     Tensor::new(&[nq, c], out)
 }
 
-simd_fn! {
-/// softmax(scale * row), in place. (The max is over eight lanes: max is exact, so any order gives
-/// the same result.)
+/// softmax(scale * row), in place.
+#[inline]
 pub fn softmax_row(row: &mut [f32], scale: f32) {
-    let mut m8 = [f32::NEG_INFINITY; 8];
-    let chunks = row.chunks_exact(8);
-    for &s in chunks.remainder() {
-        m8[0] = m8[0].max(s * scale);
-    }
-    for c in chunks {
-        for i in 0..8 {
-            m8[i] = m8[i].max(c[i] * scale);
-        }
-    }
-    let mx = m8.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-    // Weights below e^-40 (4e-18 of the largest) are set to 0: they cannot change a float32 sum,
-    // and left in they become subnormal after normalisation and in the AV products, which costs
-    // Intel CPUs a microcode assist per operation (attention ran ~6x slower on a Xeon).
-    for s in row.iter_mut() {
-        let x = *s * scale - mx;
-        // exp of the clamped value: once vectorised, every lane computes exp, and far below
-        // -40 it would produce subnormals (microcode assists); those lanes are 0 anyway.
-        *s = if x < -40.0 { 0.0 } else { exp_g::<F>(x.max(-40.0)) };
-    }
-    let inv = (1.0 / sum64(row)) as f32;
-    for s in row.iter_mut() {
-        *s *= inv;
-    }
-}
+    crate::simd::softmax_row(row, scale);
 }
 
 /// Query rows per attention task (see `attention_into`); HTDEMUCS_ATTN_BLOCK overrides (0: the

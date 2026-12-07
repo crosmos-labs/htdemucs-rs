@@ -11,6 +11,7 @@ pub mod model;
 pub mod ops;
 pub mod pyrandom;
 pub mod roformer;
+pub mod simd;
 pub mod stft;
 pub mod tensor;
 pub mod transformer;
