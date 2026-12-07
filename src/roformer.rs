@@ -420,16 +420,6 @@ fn exp_pass_row(row: &mut [f32], scale: f32, mx: f32) {
 }
 }
 
-simd_fn! {
-/// Attention output of one head scaled by sigmoid(gate + bias), one row.
-fn gate_row(o: &mut [f32], g: f32) {
-    let s = sigmoid_g::<F>(g);
-    for v in o.iter_mut() {
-        *v *= s;
-    }
-}
-}
-
 /// Rotary embedding tables (rotary_embedding_torch 0.3.5, `freqs_for='lang'`, interleaved pairs):
 /// angle(p, i) = float32(p) * freqs[i] in float32; cos / sin of it rounded to float32.
 struct Rope {
@@ -452,20 +442,6 @@ impl Rope {
         }
         Rope { len, cos, sin }
     }
-
-    /// Rotates the `heads` (head, dim_head) vectors of row `x` at sequence position `p`:
-    /// out = t * cos + rotate_half(t) * sin, rotate_half pairing (2i, 2i+1) -> (-x[2i+1], x[2i]).
-    #[inline]
-    fn apply(&self, x: &mut [f32], p: usize, dim_head: usize) {
-        let h = dim_head / 2;
-        rope_row(x, &self.cos[p * h..(p + 1) * h], &self.sin[p * h..(p + 1) * h]);
-    }
-}
-
-/// One row's heads rotated (see `Rope::apply`): pairs (a, b) -> (a c - b s, b c + a s).
-#[inline]
-fn rope_row(x: &mut [f32], c: &[f32], s: &[f32]) {
-    crate::simd::rope_row(x, c, s);
 }
 
 /// One `Transformer` of depth 1: Attention (RMSNorm, qkv, rotary, attention, gates, to_out),
@@ -495,7 +471,8 @@ struct Scratch {
     scores: Vec<f32>,
     x: Vec<f32>,
     inv: Vec<f32>,
-    kt: Vec<f32>,
+    qkv_h: Vec<f32>,
+    head_o: Vec<f32>,
 }
 
 fn grow(v: &mut Vec<f32>, n: usize) -> &mut [f32] {
@@ -556,44 +533,42 @@ impl Block {
             let _p = prof::gemm(prof::PROJ, n, wq, dim);
             sgemm_par(n, wq, dim, h, dim, 1, &self.w_qkvg, 1, dim, big, wq, false, false);
         }
-        {
-            let _p = prof::scope(prof::ROPE);
-            for (r, row) in big.chunks_exact_mut(wq).take(n).enumerate() {
-                let p = r % len;
-                rope.apply(&mut row[..inner], p, dim_head);
-                rope.apply(&mut row[inner..2 * inner], p, dim_head);
-            }
-        }
         let ao = grow(&mut sc.ao, n * inner);
         let rows = attn_rows();
-        let kt_on = attn_kt();
         let tile = grow(&mut sc.scores, rows.min(len) * len);
+        // One head at a time: 3 * len * dim_head fits in L2 cache (~1.3 MB for Mega 20s)
+        // and stays hot from RoPE/pack straight into QK^T and AV.
+        let qkv_h = grow(&mut sc.qkv_h, 3 * len * dim_head);
+        let (qh, kv_h) = qkv_h.split_at_mut(len * dim_head);
+        let (kh, vh) = kv_h.split_at_mut(len * dim_head);
+        let head_o = grow(&mut sc.head_o, rows.min(len) * dim_head);
         let sm = 1.0 / (dim_head as f32).sqrt();
+        let half_dh = dim_head / 2;
         for s0 in (0..n).step_by(len) {
             for hd in 0..heads {
-                let q = &big[s0 * wq + hd * dim_head..];
-                let k = &big[s0 * wq + inner + hd * dim_head..];
-                let v = &big[s0 * wq + 2 * inner + hd * dim_head..];
-                // K^T of this head, (dim_head, len) contiguous, so the QK^T GEMMs read it in place.
-                let (kb, kb_rs, kb_cs) = if kt_on {
-                    let _p = prof::scope(prof::COPY);
-                    let kt = grow(&mut sc.kt, dim_head * len);
-                    for j in 0..len {
-                        let kr = &k[j * wq..j * wq + dim_head];
-                        for (d, &val) in kr.iter().enumerate() {
-                            kt[d * len + j] = val;
-                        }
+                // Fused RoPE + contiguous packing for this head (3 sequential write streams).
+                {
+                    let _p = prof::scope(prof::ROPE);
+                    let q_off = hd * dim_head;
+                    let k_off = inner + q_off;
+                    let v_off = 2 * inner + q_off;
+                    for p in 0..len {
+                        let base = (s0 + p) * wq;
+                        let dst_off = p * dim_head;
+                        let cos = &rope.cos[p * half_dh..(p + 1) * half_dh];
+                        let sin = &rope.sin[p * half_dh..(p + 1) * half_dh];
+                        crate::simd::rope_copy_head(&big[base + q_off..base + q_off + dim_head], &mut qh[dst_off..dst_off + dim_head], cos, sin);
+                        crate::simd::rope_copy_head(&big[base + k_off..base + k_off + dim_head], &mut kh[dst_off..dst_off + dim_head], cos, sin);
+                        vh[dst_off..dst_off + dim_head].copy_from_slice(&big[base + v_off..base + v_off + dim_head]);
                     }
-                    (&sc.kt[..dim_head * len], len, 1)
-                } else {
-                    (k, 1, wq)
-                };
+                }
+                let bg = self.b_gates[hd];
                 for r0 in (0..len).step_by(rows) {
                     let m = rows.min(len - r0);
                     let t = &mut tile[..m * len];
                     {
                         let _p = prof::gemm(prof::QK, m, len, dim_head);
-                        sgemm_par(m, len, dim_head, &q[r0 * wq..], wq, 1, kb, kb_rs, kb_cs, t, len, false, false);
+                        sgemm_par(m, len, dim_head, &qh[r0 * dim_head..], dim_head, 1, kh, 1, dim_head, t, len, false, false);
                     }
                     let inv = &mut sc.inv;
                     {
@@ -601,24 +576,21 @@ impl Block {
                         inv.clear();
                         inv.extend(t.chunks_exact_mut(len).map(|row| softmax_unnorm(row, sm)));
                     }
-                    let o = &mut ao[(s0 + r0) * inner + hd * dim_head..];
+                    let ob = &mut head_o[..m * dim_head];
                     {
                         let _p = prof::gemm(prof::AV, m, dim_head, len);
-                        sgemm_par(m, dim_head, len, t, len, 1, v, wq, 1, o, inner, false, false);
+                        sgemm_par(m, dim_head, len, t, len, 1, vh, dim_head, 1, ob, dim_head, false, false);
                     }
-                    let _p = prof::scope(prof::SOFTMAX);
-                    for (r, &s) in inv.iter().enumerate() {
-                        o[r * inner..r * inner + dim_head].iter_mut().for_each(|x| *x *= s);
+                    // Fused softmax normalisation + per-head sigmoid gate + write to `ao`.
+                    {
+                        let _p = prof::scope(prof::GATES);
+                        for (r, &inv_s) in inv.iter().enumerate() {
+                            let g = big[(s0 + r0 + r) * wq + 3 * inner + hd] + bg;
+                            let scale_g = inv_s * sigmoid_g::<crate::ops::Native>(g);
+                            let dst = &mut ao[(s0 + r0 + r) * inner + hd * dim_head..(s0 + r0 + r) * inner + (hd + 1) * dim_head];
+                            crate::simd::scale_copy(&ob[r * dim_head..(r + 1) * dim_head], dst, scale_g);
+                        }
                     }
-                }
-            }
-        }
-        {
-            let _p = prof::scope(prof::GATES);
-            for (r, row) in ao.chunks_exact_mut(inner).enumerate() {
-                let g = &big[r * wq + 3 * inner..r * wq + 3 * inner + heads];
-                for (hd, o) in row.chunks_exact_mut(dim_head).enumerate() {
-                    gate_row(o, g[hd] + self.b_gates[hd]);
                 }
             }
         }
@@ -697,13 +669,6 @@ pub struct Roformer {
 
 /// The name this port started with (Kim's model only).
 pub type MelRoformer = Roformer;
-
-/// K transposed per head before the QK^T GEMMs (MR_ATTN_KT=1; off by default: on the runners
-/// the faster QK^T GEMM about paid for the transposes, no more).
-fn attn_kt() -> bool {
-    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *C.get_or_init(|| std::env::var("MR_ATTN_KT").as_deref() == Ok("1"))
-}
 
 /// Frames per frequency-transformer task (60 bands each): fixed, so results do not depend on
 /// the thread count; MR_FREQ_GROUP overrides.

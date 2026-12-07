@@ -137,17 +137,17 @@ mod neon {
         }
     }
 
-    /// 2^y for y already clamped to [-126, 127].
+    /// 2^y for y already clamped to [-126, 127], using Estrin's scheme (3-FMA depth).
     #[inline(always)]
     unsafe fn exp2_clamped(y: float32x4_t) -> float32x4_t {
         unsafe {
             let n = vrndnq_f32(y);
             let f = vsubq_f32(y, n);
-            let mut p = vfmaq_f32(vdupq_n_f32(E2_C4), vdupq_n_f32(E2_C5), f);
-            p = vfmaq_f32(vdupq_n_f32(E2_C3), p, f);
-            p = vfmaq_f32(vdupq_n_f32(E2_C2), p, f);
-            p = vfmaq_f32(vdupq_n_f32(E2_C1), p, f);
-            p = vfmaq_f32(vdupq_n_f32(E2_C0), p, f);
+            let f2 = vmulq_f32(f, f);
+            let p01 = vfmaq_f32(vdupq_n_f32(E2_C0), vdupq_n_f32(E2_C1), f);
+            let p23 = vfmaq_f32(vdupq_n_f32(E2_C2), vdupq_n_f32(E2_C3), f);
+            let p45 = vfmaq_f32(vdupq_n_f32(E2_C4), vdupq_n_f32(E2_C5), f);
+            let p = vfmaq_f32(p01, f2, vfmaq_f32(p23, f2, p45));
             let ni = vcvtq_s32_f32(n);
             let exp_bits = vshlq_n_s32::<23>(vaddq_s32(ni, vdupq_n_s32(127)));
             vmulq_f32(p, vreinterpretq_f32_s32(exp_bits))
@@ -161,15 +161,17 @@ mod neon {
             let z = vabsq_f32(u);
             let denom = vfmaq_f32(vdupq_n_f32(1.0), vdupq_n_f32(0.5), z);
             let t = rcp_nr(denom);
-            let mut p = vfmaq_f32(vdupq_n_f32(NR1), vdupq_n_f32(NR0), t);
-            p = vfmaq_f32(vdupq_n_f32(NR2), p, t);
-            p = vfmaq_f32(vdupq_n_f32(NR3), p, t);
-            p = vfmaq_f32(vdupq_n_f32(NR4), p, t);
-            p = vfmaq_f32(vdupq_n_f32(NR5), p, t);
-            p = vfmaq_f32(vdupq_n_f32(NR6), p, t);
-            p = vfmaq_f32(vdupq_n_f32(NR7), p, t);
-            p = vfmaq_f32(vdupq_n_f32(NR8), p, t);
-            let poly = vfmaq_f32(vdupq_n_f32(NR9), p, t);
+            let t2 = vmulq_f32(t, t);
+            let t4 = vmulq_f32(t2, t2);
+            let t8 = vmulq_f32(t4, t4);
+            let q0 = vfmaq_f32(vdupq_n_f32(NR9), vdupq_n_f32(NR8), t);
+            let q1 = vfmaq_f32(vdupq_n_f32(NR7), vdupq_n_f32(NR6), t);
+            let q2 = vfmaq_f32(vdupq_n_f32(NR5), vdupq_n_f32(NR4), t);
+            let q3 = vfmaq_f32(vdupq_n_f32(NR3), vdupq_n_f32(NR2), t);
+            let q4 = vfmaq_f32(vdupq_n_f32(NR1), vdupq_n_f32(NR0), t);
+            let r0 = vfmaq_f32(q0, t2, q1);
+            let r1 = vfmaq_f32(q2, t2, q3);
+            let poly = vfmaq_f32(vfmaq_f32(r0, t4, r1), t8, q4);
             let zz = vmulq_f32(z, z);
             let e = vfmaq_f32(poly, zz, vdupq_n_f32(-LOG2E));
             let lo = vdupq_n_f32(-126.0);
@@ -308,6 +310,30 @@ mod neon {
                 j += 1;
             }
             (1.0 / sum) as f32
+        }
+    }
+
+    pub unsafe fn scale_copy(src: &[f32], dst: &mut [f32], s: f32) {
+        unsafe {
+            let n = src.len();
+            let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
+            let vs = vdupq_n_f32(s);
+            let mut i = 0;
+            while i + 16 <= n {
+                vst1q_f32(dp.add(i), vmulq_f32(vld1q_f32(sp.add(i)), vs));
+                vst1q_f32(dp.add(i + 4), vmulq_f32(vld1q_f32(sp.add(i + 4)), vs));
+                vst1q_f32(dp.add(i + 8), vmulq_f32(vld1q_f32(sp.add(i + 8)), vs));
+                vst1q_f32(dp.add(i + 12), vmulq_f32(vld1q_f32(sp.add(i + 12)), vs));
+                i += 16;
+            }
+            while i + 4 <= n {
+                vst1q_f32(dp.add(i), vmulq_f32(vld1q_f32(sp.add(i)), vs));
+                i += 4;
+            }
+            while i < n {
+                *dp.add(i) = *sp.add(i) * s;
+                i += 1;
+            }
         }
     }
 
@@ -617,11 +643,11 @@ mod avx2 {
         unsafe {
             let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(y);
             let f = _mm256_sub_ps(y, n);
-            let mut p = _mm256_fmadd_ps(_mm256_set1_ps(E2_C5), f, _mm256_set1_ps(E2_C4));
-            p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(E2_C3));
-            p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(E2_C2));
-            p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(E2_C1));
-            p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(E2_C0));
+            let f2 = _mm256_mul_ps(f, f);
+            let p01 = _mm256_fmadd_ps(_mm256_set1_ps(E2_C1), f, _mm256_set1_ps(E2_C0));
+            let p23 = _mm256_fmadd_ps(_mm256_set1_ps(E2_C3), f, _mm256_set1_ps(E2_C2));
+            let p45 = _mm256_fmadd_ps(_mm256_set1_ps(E2_C5), f, _mm256_set1_ps(E2_C4));
+            let p = _mm256_fmadd_ps(f2, _mm256_fmadd_ps(f2, p45, p23), p01);
             let ni = _mm256_cvtps_epi32(n);
             let exp_bits = _mm256_slli_epi32::<23>(_mm256_add_epi32(ni, _mm256_set1_epi32(127)));
             _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits))
@@ -637,15 +663,17 @@ mod avx2 {
             let z = _mm256_andnot_ps(sign_mask, u);
             let denom = _mm256_fmadd_ps(_mm256_set1_ps(0.5), z, _mm256_set1_ps(1.0));
             let t = rcp_nr(denom);
-            let mut p = _mm256_fmadd_ps(_mm256_set1_ps(NR0), t, _mm256_set1_ps(NR1));
-            p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(NR2));
-            p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(NR3));
-            p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(NR4));
-            p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(NR5));
-            p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(NR6));
-            p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(NR7));
-            p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(NR8));
-            let poly = _mm256_fmadd_ps(p, t, _mm256_set1_ps(NR9));
+            let t2 = _mm256_mul_ps(t, t);
+            let t4 = _mm256_mul_ps(t2, t2);
+            let t8 = _mm256_mul_ps(t4, t4);
+            let q0 = _mm256_fmadd_ps(_mm256_set1_ps(NR8), t, _mm256_set1_ps(NR9));
+            let q1 = _mm256_fmadd_ps(_mm256_set1_ps(NR6), t, _mm256_set1_ps(NR7));
+            let q2 = _mm256_fmadd_ps(_mm256_set1_ps(NR4), t, _mm256_set1_ps(NR5));
+            let q3 = _mm256_fmadd_ps(_mm256_set1_ps(NR2), t, _mm256_set1_ps(NR3));
+            let q4 = _mm256_fmadd_ps(_mm256_set1_ps(NR0), t, _mm256_set1_ps(NR1));
+            let r0 = _mm256_fmadd_ps(t2, q1, q0);
+            let r1 = _mm256_fmadd_ps(t2, q3, q2);
+            let poly = _mm256_fmadd_ps(t8, q4, _mm256_fmadd_ps(t4, r1, r0));
             let zz = _mm256_mul_ps(z, z);
             let e = _mm256_fmadd_ps(zz, _mm256_set1_ps(-LOG2E), poly);
             let lo = _mm256_set1_ps(-126.0);
@@ -788,6 +816,31 @@ mod avx2 {
                 j += 1;
             }
             (1.0 / sum) as f32
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn scale_copy(src: &[f32], dst: &mut [f32], s: f32) {
+        unsafe {
+            let n = src.len();
+            let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
+            let vs = _mm256_set1_ps(s);
+            let mut i = 0;
+            while i + 32 <= n {
+                _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(_mm256_loadu_ps(sp.add(i)), vs));
+                _mm256_storeu_ps(dp.add(i + 8), _mm256_mul_ps(_mm256_loadu_ps(sp.add(i + 8)), vs));
+                _mm256_storeu_ps(dp.add(i + 16), _mm256_mul_ps(_mm256_loadu_ps(sp.add(i + 16)), vs));
+                _mm256_storeu_ps(dp.add(i + 24), _mm256_mul_ps(_mm256_loadu_ps(sp.add(i + 24)), vs));
+                i += 32;
+            }
+            while i + 8 <= n {
+                _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(_mm256_loadu_ps(sp.add(i)), vs));
+                i += 8;
+            }
+            while i < n {
+                *dp.add(i) = *sp.add(i) * s;
+                i += 1;
+            }
         }
     }
 
@@ -1059,11 +1112,11 @@ mod avx512 {
         unsafe {
             let n = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(y);
             let f = _mm512_sub_ps(y, n);
-            let mut p = _mm512_fmadd_ps(_mm512_set1_ps(E2_C5), f, _mm512_set1_ps(E2_C4));
-            p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(E2_C3));
-            p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(E2_C2));
-            p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(E2_C1));
-            p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(E2_C0));
+            let f2 = _mm512_mul_ps(f, f);
+            let p01 = _mm512_fmadd_ps(_mm512_set1_ps(E2_C1), f, _mm512_set1_ps(E2_C0));
+            let p23 = _mm512_fmadd_ps(_mm512_set1_ps(E2_C3), f, _mm512_set1_ps(E2_C2));
+            let p45 = _mm512_fmadd_ps(_mm512_set1_ps(E2_C5), f, _mm512_set1_ps(E2_C4));
+            let p = _mm512_fmadd_ps(f2, _mm512_fmadd_ps(f2, p45, p23), p01);
             let ni = _mm512_cvtps_epi32(n);
             let exp_bits = _mm512_slli_epi32::<23>(_mm512_add_epi32(ni, _mm512_set1_epi32(127)));
             _mm512_mul_ps(p, _mm512_castsi512_ps(exp_bits))
@@ -1078,15 +1131,17 @@ mod avx512 {
             let z = _mm512_abs_ps(u);
             let denom = _mm512_fmadd_ps(_mm512_set1_ps(0.5), z, _mm512_set1_ps(1.0));
             let t = rcp_nr(denom);
-            let mut p = _mm512_fmadd_ps(_mm512_set1_ps(NR0), t, _mm512_set1_ps(NR1));
-            p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(NR2));
-            p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(NR3));
-            p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(NR4));
-            p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(NR5));
-            p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(NR6));
-            p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(NR7));
-            p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(NR8));
-            let poly = _mm512_fmadd_ps(p, t, _mm512_set1_ps(NR9));
+            let t2 = _mm512_mul_ps(t, t);
+            let t4 = _mm512_mul_ps(t2, t2);
+            let t8 = _mm512_mul_ps(t4, t4);
+            let q0 = _mm512_fmadd_ps(_mm512_set1_ps(NR8), t, _mm512_set1_ps(NR9));
+            let q1 = _mm512_fmadd_ps(_mm512_set1_ps(NR6), t, _mm512_set1_ps(NR7));
+            let q2 = _mm512_fmadd_ps(_mm512_set1_ps(NR4), t, _mm512_set1_ps(NR5));
+            let q3 = _mm512_fmadd_ps(_mm512_set1_ps(NR2), t, _mm512_set1_ps(NR3));
+            let q4 = _mm512_fmadd_ps(_mm512_set1_ps(NR0), t, _mm512_set1_ps(NR1));
+            let r0 = _mm512_fmadd_ps(t2, q1, q0);
+            let r1 = _mm512_fmadd_ps(t2, q3, q2);
+            let poly = _mm512_fmadd_ps(t8, q4, _mm512_fmadd_ps(t4, r1, r0));
             let zz = _mm512_mul_ps(z, z);
             let e = _mm512_fmadd_ps(zz, _mm512_set1_ps(-LOG2E), poly);
             let lo = _mm512_set1_ps(-126.0);
@@ -1222,6 +1277,31 @@ mod avx512 {
                 j += 1;
             }
             (1.0 / sum) as f32
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,avx2,fma")]
+    pub unsafe fn scale_copy(src: &[f32], dst: &mut [f32], s: f32) {
+        unsafe {
+            let n = src.len();
+            let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
+            let vs = _mm512_set1_ps(s);
+            let mut i = 0;
+            while i + 64 <= n {
+                _mm512_storeu_ps(dp.add(i), _mm512_mul_ps(_mm512_loadu_ps(sp.add(i)), vs));
+                _mm512_storeu_ps(dp.add(i + 16), _mm512_mul_ps(_mm512_loadu_ps(sp.add(i + 16)), vs));
+                _mm512_storeu_ps(dp.add(i + 32), _mm512_mul_ps(_mm512_loadu_ps(sp.add(i + 32)), vs));
+                _mm512_storeu_ps(dp.add(i + 48), _mm512_mul_ps(_mm512_loadu_ps(sp.add(i + 48)), vs));
+                i += 64;
+            }
+            while i + 16 <= n {
+                _mm512_storeu_ps(dp.add(i), _mm512_mul_ps(_mm512_loadu_ps(sp.add(i)), vs));
+                i += 16;
+            }
+            while i < n {
+                *dp.add(i) = *sp.add(i) * s;
+                i += 1;
+            }
         }
     }
 
@@ -1450,6 +1530,30 @@ pub fn softmax_unnorm(row: &mut [f32], scale: f32) -> f32 {
 pub fn softmax_row(row: &mut [f32], scale: f32) {
     let inv = softmax_unnorm(row, scale);
     scale_slice(row, inv);
+}
+
+#[inline]
+pub fn scale_copy(src: &[f32], dst: &mut [f32], s: f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { neon::scale_copy(src, dst, s) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::ops::avx512() {
+            unsafe { avx512::scale_copy(src, dst, s) };
+            return;
+        }
+        if crate::ops::avx2_fma() {
+            unsafe { avx2::scale_copy(src, dst, s) };
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
+    for (d, &v) in dst.iter_mut().zip(src) {
+        *d = v * s;
+    }
 }
 
 #[inline]
