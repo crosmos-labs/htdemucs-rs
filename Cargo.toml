@@ -23,6 +23,8 @@ symphonia = { version = "0.6.1", default-features = false, features = ["aac", "i
 default = ["avx512"]
 # Use Apple's Accelerate BLAS for matrix products on macOS (Apple silicon AMX units).
 accelerate = []
+# Use Apple's Metal GPU (MPSMatrixMultiplication FP16 + FlashAttention shaders) on macOS.
+metal = []
 # Link the system OpenBLAS for the matrix products instead of the gemm crate (benchmarking only).
 openblas = []
 # AVX-512 GEMM kernels in the gemm crate (still dispatched at run time; AVX2 machines unaffected).

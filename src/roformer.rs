@@ -691,6 +691,8 @@ pub struct Roformer {
     final_norm: Option<Vec<f32>>,
     /// Per mask head, per band.
     band_out: Vec<Vec<BandOut>>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    metal: Option<crate::metal::MetalStack>,
 }
 
 /// The name this port started with (Kim's model only).
@@ -771,7 +773,37 @@ impl Roformer {
             }
         }
         let spec = Spec::new(cfg.stft_n_fft, cfg.stft_hop_length);
-        Ok(Roformer { cfg, spec, band_in, layers, final_norm, band_out })
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let metal = {
+            let hidden = cfg.ff_mult * dim;
+            let m = crate::metal::MetalStack::new(
+                cfg.depth,
+                dim,
+                cfg.heads,
+                cfg.dim_head,
+                hidden,
+                cfg.num_bands,
+                cfg.transformer_norm_output,
+                final_norm.as_deref(),
+            );
+            if let Some(ref m) = m {
+                for (i, (tb, fb)) in layers.iter().enumerate() {
+                    m.set_block(i, false, &tb.attn_norm, &tb.w_qkvg, &tb.b_gates, &tb.w_out, &tb.ff_norm, &tb.w1, &tb.b1, &tb.w2, &tb.b2, tb.out_norm.as_deref());
+                    m.set_block(i, true, &fb.attn_norm, &fb.w_qkvg, &fb.b_gates, &fb.w_out, &fb.ff_norm, &fb.w1, &fb.b1, &fb.w2, &fb.b2, fb.out_norm.as_deref());
+                }
+            }
+            m
+        };
+        Ok(Roformer {
+            cfg,
+            spec,
+            band_in,
+            layers,
+            final_norm,
+            band_out,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            metal,
+        })
     }
 
     /// Layer i's time transformer on x (band, frame, dim): one task per band.
@@ -925,6 +957,15 @@ impl Roformer {
 
         let rope_t = Rope::new(frames, &self.layers[0].0.freqs);
         let rope_f = Rope::new(nb, &self.layers[0].1.freqs);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if !tr.on() {
+            if let Some(ref m) = self.metal {
+                prof::part(1);
+                let _p = prof::scope(prof::PROJ);
+                m.run_stack(&mut x, frames, &rope_t.cos, &rope_t.sin, &rope_f.cos, &rope_f.sin, attn_window().unwrap_or(0));
+                return (spec, x, frames);
+            }
+        }
         for i in 0..self.layers.len() {
             self.time_layer(i, &mut x, frames, &rope_t);
             if tr.on() {
