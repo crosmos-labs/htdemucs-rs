@@ -72,6 +72,20 @@ impl QMatrix {
         self
     }
 
+    /// Dequantizes back to row-major FP32 (used for uploading pre-quantized Q8 weights to Metal FP16).
+    pub fn dequantize_f32(&self) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.rows * self.cols];
+        for r in 0..self.rows {
+            let s = self.scales[r];
+            let src = &self.data[r * self.cols..(r + 1) * self.cols];
+            let dst = &mut out[r * self.cols..(r + 1) * self.cols];
+            for (d, &q) in dst.iter_mut().zip(src) {
+                *d = q as f32 * s;
+            }
+        }
+        out
+    }
+
     /// Computes `out (m, rows) = a (m, cols) * self^T` using dynamic per-row W8A8 GEMM.
     pub fn matmul_f32(&self, a: &[f32], m: usize, out: &mut [f32], sc: &mut QScratch) {
         let (n, k) = (self.rows, self.cols);
@@ -834,6 +848,287 @@ mod avx512_vnni {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Group-32 symmetric INT4 (Q4_0-style) weight matrix with W4A8 SIMD GEMM
+// ---------------------------------------------------------------------------
+
+/// Row-major `(rows, cols)` weight matrix quantized in groups of 32 along `cols` to symmetric
+/// signed 4-bit integers in `[-7, 7]` (biased by `+8` into `1..15`).
+/// Within each 32-element group (16 packed bytes), byte `t` holds element `t` in its low nibble
+/// and element `t + 16` in its high nibble, enabling branchless 4-instruction SIMD unpacking.
+pub struct Q4Matrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub groups: usize,
+    pub packed: Vec<u8>,
+    pub scales: Vec<f32>,
+}
+
+impl Q4Matrix {
+    pub fn quantize(w: &[f32], rows: usize, cols: usize) -> Self {
+        assert_eq!(w.len(), rows * cols);
+        assert_eq!(cols % 32, 0, "Q4Matrix requires cols % 32 == 0");
+        let groups = cols / 32;
+        let mut packed = vec![0u8; rows * groups * 16];
+        let mut scales = vec![0.0f32; rows * groups];
+        for r in 0..rows {
+            for g in 0..groups {
+                let src = &w[r * cols + g * 32..r * cols + (g + 1) * 32];
+                let max_abs = src.iter().fold(0.0f32, |mx, &v| mx.max(v.abs()));
+                let (scale, inv) = if max_abs > 0.0 { (max_abs / 7.0, 7.0 / max_abs) } else { (0.0, 0.0) };
+                scales[r * groups + g] = scale;
+                let dst = &mut packed[(r * groups + g) * 16..(r * groups + g + 1) * 16];
+                for t in 0..16 {
+                    let lo = ((src[t] * inv).round_ties_even().clamp(-7.0, 7.0) as i32 + 8) as u8;
+                    let hi = ((src[t + 16] * inv).round_ties_even().clamp(-7.0, 7.0) as i32 + 8) as u8;
+                    dst[t] = (lo & 0x0f) | (hi << 4);
+                }
+            }
+        }
+        Q4Matrix { rows, cols, groups, packed, scales }
+    }
+
+    pub fn from_packed(packed: Vec<u8>, scales: Vec<f32>, rows: usize, cols: usize) -> Self {
+        assert_eq!(cols % 32, 0, "Q4Matrix requires cols % 32 == 0");
+        let groups = cols / 32;
+        assert_eq!(packed.len(), rows * groups * 16);
+        assert_eq!(scales.len(), rows * groups);
+        Q4Matrix { rows, cols, groups, packed, scales }
+    }
+
+    /// Computes `out (m, rows) = a (m, cols) * self^T` using dynamic per-row W4A8 GEMM.
+    pub fn matmul_f32(&self, a: &[f32], m: usize, out: &mut [f32], sc: &mut QScratch) {
+        let (n, k, g) = (self.rows, self.cols, self.groups);
+        debug_assert_eq!(a.len(), m * k);
+        debug_assert_eq!(out.len(), m * n);
+        if m == 0 || n == 0 {
+            return;
+        }
+        quantize_rows_i8(a, m, k, &mut sc.aq_i8, &mut sc.scales_a);
+
+        #[cfg(target_arch = "aarch64")]
+        if has_neon_dotprod() {
+            unsafe { neon_q4::gemm_q4(m, n, g, &sc.aq_i8, &sc.scales_a, &self.packed, &self.scales, out) };
+            return;
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if crate::ops::avx2_fma() {
+            unsafe { avx2_q4::gemm_q4(m, n, g, &sc.aq_i8, &sc.scales_a, &self.packed, &self.scales, out) };
+            return;
+        }
+
+        gemm_q4_scalar(m, n, g, &sc.aq_i8, &sc.scales_a, &self.packed, &self.scales, out);
+    }
+}
+
+fn gemm_q4_scalar(m: usize, n: usize, groups: usize, a: &[i8], sa: &[f32], packed: &[u8], sb: &[f32], out: &mut [f32]) {
+    let k = groups * 32;
+    for i in 0..m {
+        let ar = &a[i * k..(i + 1) * k];
+        let sai = sa[i];
+        let orow = &mut out[i * n..(i + 1) * n];
+        for j in 0..n {
+            let mut acc = 0.0f32;
+            for g in 0..groups {
+                let p = &packed[(j * groups + g) * 16..(j * groups + g + 1) * 16];
+                let ag = &ar[g * 32..(g + 1) * 32];
+                let mut d = 0i32;
+                for t in 0..16 {
+                    let b = p[t];
+                    let lo = (b & 0x0f) as i32 - 8;
+                    let hi = (b >> 4) as i32 - 8;
+                    d += ag[t] as i32 * lo + ag[t + 16] as i32 * hi;
+                }
+                acc += d as f32 * sb[j * groups + g];
+            }
+            orow[j] = acc * sai;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon_q4 {
+    use std::arch::aarch64::*;
+
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn gemm_q4(m: usize, n: usize, groups: usize, a: &[i8], sa: &[f32], packed: &[u8], sb: &[f32], out: &mut [f32]) {
+        unsafe {
+            let k = groups * 32;
+            let ap = a.as_ptr();
+            let bp = packed.as_ptr();
+            let sbp = sb.as_ptr();
+            let op = out.as_mut_ptr();
+            let m0f = vdupq_n_u8(0x0f);
+            let v8 = vdupq_n_s8(8);
+            let jb = ((49152 / (groups * 16).max(1)).clamp(8, 128)) & !3;
+
+            let mut j0 = 0;
+            while j0 < n {
+                let j_end = (j0 + jb).min(n);
+                let j_end4 = j0 + ((j_end - j0) & !3);
+                let mut i = 0;
+                while i + 4 <= m {
+                    let a0 = ap.add(i * k);
+                    let a1 = ap.add((i + 1) * k);
+                    let a2 = ap.add((i + 2) * k);
+                    let a3 = ap.add((i + 3) * k);
+                    let (sa0, sa1, sa2, sa3) = (sa[i], sa[i + 1], sa[i + 2], sa[i + 3]);
+
+                    let mut j = j0;
+                    while j < j_end4 {
+                        let b0 = bp.add(j * groups * 16);
+                        let b1 = bp.add((j + 1) * groups * 16);
+                        let b2 = bp.add((j + 2) * groups * 16);
+                        let b3 = bp.add((j + 3) * groups * 16);
+                        let mut col0 = vdupq_n_f32(0.0);
+                        let mut col1 = col0;
+                        let mut col2 = col0;
+                        let mut col3 = col0;
+                        for g in 0..groups {
+                            let go = g * 32;
+                            let pgo = g * 16;
+                            let va0_l = vld1q_s8(a0.add(go));      let va0_h = vld1q_s8(a0.add(go + 16));
+                            let va1_l = vld1q_s8(a1.add(go));      let va1_h = vld1q_s8(a1.add(go + 16));
+                            let va2_l = vld1q_s8(a2.add(go));      let va2_h = vld1q_s8(a2.add(go + 16));
+                            let va3_l = vld1q_s8(a3.add(go));      let va3_h = vld1q_s8(a3.add(go + 16));
+
+                            macro_rules! step {
+                                ($bp:expr, $sb_idx:expr, $acc:ident) => {{
+                                    let pk = vld1q_u8($bp.add(pgo));
+                                    let wl = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(pk, m0f)), v8);
+                                    let wh = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(pk)), v8);
+                                    let z = vdupq_n_s32(0);
+                                    let c0 = vdotq_s32(vdotq_s32(z, va0_l, wl), va0_h, wh);
+                                    let c1 = vdotq_s32(vdotq_s32(z, va1_l, wl), va1_h, wh);
+                                    let c2 = vdotq_s32(vdotq_s32(z, va2_l, wl), va2_h, wh);
+                                    let c3 = vdotq_s32(vdotq_s32(z, va3_l, wl), va3_h, wh);
+                                    let sums = vpaddq_s32(vpaddq_s32(c0, c1), vpaddq_s32(c2, c3));
+                                    $acc = vfmaq_n_f32($acc, vcvtq_f32_s32(sums), *sbp.add($sb_idx));
+                                }};
+                            }
+                            step!(b0, j * groups + g, col0);
+                            step!(b1, (j + 1) * groups + g, col1);
+                            step!(b2, (j + 2) * groups + g, col2);
+                            step!(b3, (j + 3) * groups + g, col3);
+                        }
+                        // Transpose 4x4 (col0..col3 hold rows 0..3 for columns j..j+3) and scale by sa0..sa3.
+                        let t0 = vzip1q_f32(col0, col1);
+                        let t1 = vzip2q_f32(col0, col1);
+                        let t2 = vzip1q_f32(col2, col3);
+                        let t3 = vzip2q_f32(col2, col3);
+                        let r0 = vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+                        let r1 = vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+                        let r2 = vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+                        let r3 = vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+                        vst1q_f32(op.add(i * n + j), vmulq_n_f32(r0, sa0));
+                        vst1q_f32(op.add((i + 1) * n + j), vmulq_n_f32(r1, sa1));
+                        vst1q_f32(op.add((i + 2) * n + j), vmulq_n_f32(r2, sa2));
+                        vst1q_f32(op.add((i + 3) * n + j), vmulq_n_f32(r3, sa3));
+                        j += 4;
+                    }
+                    while j < j_end {
+                        let bj = bp.add(j * groups * 16);
+                        let (mut f0, mut f1, mut f2, mut f3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for g in 0..groups {
+                            let pk = vld1q_u8(bj.add(g * 16));
+                            let wl = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(pk, m0f)), v8);
+                            let wh = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(pk)), v8);
+                            let go = g * 32;
+                            let z = vdupq_n_s32(0);
+                            let s = *sbp.add(j * groups + g);
+                            f0 += vaddvq_s32(vdotq_s32(vdotq_s32(z, vld1q_s8(a0.add(go)), wl), vld1q_s8(a0.add(go + 16)), wh)) as f32 * s;
+                            f1 += vaddvq_s32(vdotq_s32(vdotq_s32(z, vld1q_s8(a1.add(go)), wl), vld1q_s8(a1.add(go + 16)), wh)) as f32 * s;
+                            f2 += vaddvq_s32(vdotq_s32(vdotq_s32(z, vld1q_s8(a2.add(go)), wl), vld1q_s8(a2.add(go + 16)), wh)) as f32 * s;
+                            f3 += vaddvq_s32(vdotq_s32(vdotq_s32(z, vld1q_s8(a3.add(go)), wl), vld1q_s8(a3.add(go + 16)), wh)) as f32 * s;
+                        }
+                        *op.add(i * n + j) = f0 * sa0; *op.add((i + 1) * n + j) = f1 * sa1;
+                        *op.add((i + 2) * n + j) = f2 * sa2; *op.add((i + 3) * n + j) = f3 * sa3;
+                        j += 1;
+                    }
+                    i += 4;
+                }
+                while i < m {
+                    let ai = ap.add(i * k);
+                    let sai = sa[i];
+                    for j in j0..j_end {
+                        let bj = bp.add(j * groups * 16);
+                        let mut f = 0.0f32;
+                        for g in 0..groups {
+                            let pk = vld1q_u8(bj.add(g * 16));
+                            let wl = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(pk, m0f)), v8);
+                            let wh = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(pk)), v8);
+                            let go = g * 32;
+                            let d = vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(ai.add(go)), wl), vld1q_s8(ai.add(go + 16)), wh));
+                            f += d as f32 * *sbp.add(j * groups + g);
+                        }
+                        *op.add(i * n + j) = f * sai;
+                    }
+                    i += 1;
+                }
+                j0 = j_end;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2_q4 {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn hsum_epi32(v: __m256i) -> i32 {
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let lo = _mm256_castsi256_si128(v);
+        let s4 = _mm_add_epi32(lo, hi);
+        let s2 = _mm_add_epi32(s4, _mm_shuffle_epi32::<0b01_00_11_10>(s4));
+        let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32::<0b00_00_00_01>(s2));
+        _mm_cvtsi128_si32(s1)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn gemm_q4(m: usize, n: usize, groups: usize, a: &[i8], sa: &[f32], packed: &[u8], sb: &[f32], out: &mut [f32]) {
+        unsafe {
+            let k = groups * 32;
+            let ap = a.as_ptr();
+            let bp = packed.as_ptr();
+            let sbp = sb.as_ptr();
+            let op = out.as_mut_ptr();
+            let m0f = _mm_set1_epi8(0x0f);
+            let v8 = _mm_set1_epi8(8);
+            let ones = _mm256_set1_epi16(1);
+            let jb = ((24576 / (groups * 16).max(1)).clamp(8, 128)) & !3;
+
+            let mut j0 = 0;
+            while j0 < n {
+                let j_end = (j0 + jb).min(n);
+                for i in 0..m {
+                    let ai = ap.add(i * k);
+                    let sai = sa[i];
+                    for j in j0..j_end {
+                        let bj = bp.add(j * groups * 16);
+                        let mut acc = 0.0f32;
+                        for g in 0..groups {
+                            let p128 = _mm_loadu_si128(bj.add(g * 16) as *const __m128i);
+                            let lo = _mm_sub_epi8(_mm_and_si128(p128, m0f), v8);
+                            let hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16::<4>(p128), m0f), v8);
+                            let w = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+                            let va = _mm256_loadu_si256(ai.add(g * 32) as *const __m256i);
+                            let ws = _mm256_sign_epi8(w, va);
+                            let p16 = _mm256_maddubs_epi16(_mm256_abs_epi8(va), ws);
+                            let d = hsum_epi32(_mm256_madd_epi16(p16, ones));
+                            acc += d as f32 * *sbp.add(j * groups + g);
+                        }
+                        *op.add(i * n + j) = acc * sai;
+                    }
+                }
+                j0 = j_end;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,6 +1174,49 @@ mod tests {
             }
             let snr = 10.0 * (sig / err).log10();
             assert!(snr > 40.0, "W8A8 SNR too low: {snr:.2} dB for ({m},{n},{k})");
+        }
+    }
+
+    #[test]
+    fn q4matrix_matches_f32_and_scalar() {
+        let mut s = 0xfedc_ba98_7654_3210u64;
+        let mut rng = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0
+        };
+        for &(m, n, k) in &[(17, 19, 64), (33, 67, 256)] {
+            let a: Vec<f32> = (0..m * k).map(|_| rng()).collect();
+            let w: Vec<f32> = (0..n * k).map(|_| rng()).collect();
+            let q4 = Q4Matrix::quantize(&w, n, k);
+            let mut out = vec![0.0f32; m * n];
+            let mut sc = QScratch::default();
+            q4.matmul_f32(&a, m, &mut out, &mut sc);
+
+            let mut aq = vec![];
+            let mut sa = vec![];
+            quantize_rows_i8_scalar(&a, m, k, &mut aq, &mut sa);
+            let mut out_sc = vec![0.0f32; m * n];
+            gemm_q4_scalar(m, n, k / 32, &aq, &sa, &q4.packed, &q4.scales, &mut out_sc);
+            for (x, y) in out.iter().zip(&out_sc) {
+                assert!((x - y).abs() < 1e-4, "Q4 SIMD vs scalar mismatch: {x} vs {y}");
+            }
+
+            let (mut sig, mut err) = (0.0f64, 0.0f64);
+            for i in 0..m {
+                for j in 0..n {
+                    let mut ref_v = 0.0f64;
+                    for l in 0..k {
+                        ref_v += a[i * k + l] as f64 * w[j * k + l] as f64;
+                    }
+                    let d = out[i * n + j] as f64 - ref_v;
+                    sig += ref_v * ref_v;
+                    err += d * d;
+                }
+            }
+            let snr = 10.0 * (sig / err).log10();
+            assert!(snr > 20.0, "W4A8 SNR too low: {snr:.2} dB for ({m},{n},{k})");
         }
     }
 }

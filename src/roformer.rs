@@ -444,10 +444,12 @@ impl Rope {
     }
 }
 
-/// Linear weight stored either in FP32 (for BLAS / exact parity) or per-row symmetric INT8 (`W8A8`).
+/// Linear weight stored either in FP32 (for BLAS / exact parity), per-row symmetric INT8 (`W8A8`),
+/// or group-32 symmetric INT4 (`W4A8`).
 enum Weight {
     F32(Vec<f32>),
     Q8(crate::quant::QMatrix),
+    Q4(crate::quant::Q4Matrix),
 }
 
 impl Weight {
@@ -463,14 +465,16 @@ impl Weight {
         match self {
             Weight::F32(v) => v.len(),
             Weight::Q8(q) => q.rows * q.cols,
+            Weight::Q4(q) => q.rows * q.cols,
         }
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    fn as_f32(&self) -> Option<&[f32]> {
+    fn to_f32(&self) -> Option<std::borrow::Cow<'_, [f32]>> {
         match self {
-            Weight::F32(v) => Some(v),
-            Weight::Q8(_) => None,
+            Weight::F32(v) => Some(std::borrow::Cow::Borrowed(v)),
+            Weight::Q8(q) => Some(std::borrow::Cow::Owned(q.dequantize_f32())),
+            Weight::Q4(_) => None,
         }
     }
 
@@ -479,6 +483,7 @@ impl Weight {
         match self {
             Weight::F32(w) => sgemm_par(m, n, k, a, k, 1, w, 1, k, out, n, false, false),
             Weight::Q8(q) => q.matmul_f32(&a[..m * k], m, &mut out[..m * n], qsc),
+            Weight::Q4(q) => q.matmul_f32(&a[..m * k], m, &mut out[..m * n], qsc),
         }
     }
 }
@@ -575,43 +580,87 @@ fn quant_int8() -> bool {
 struct RawStore {
     f32: std::collections::HashMap<String, (Vec<usize>, Vec<f32>)>,
     q8: std::collections::HashMap<String, crate::quant::QMatrix>,
+    q4: std::collections::HashMap<String, crate::quant::Q4Matrix>,
 }
 
 impl RawStore {
     fn from_safetensors(st: &mut SafeTensors) -> Self {
         let f32 = st.tensors.drain().map(|(k, t)| (k, (t.shape, t.data))).collect();
-        RawStore { f32, q8: std::collections::HashMap::new() }
+        RawStore {
+            f32,
+            q8: std::collections::HashMap::new(),
+            q4: std::collections::HashMap::new(),
+        }
     }
 
     fn load_stream(path: &Path, cfg: &Config, q8: bool) -> Result<Self, String> {
+        use crate::weights::RawTensor;
         let mut store = RawStore {
             f32: std::collections::HashMap::new(),
             q8: std::collections::HashMap::new(),
+            q4: std::collections::HashMap::new(),
         };
+        let mut raw_i8: std::collections::HashMap<String, (Vec<usize>, Vec<i8>)> = std::collections::HashMap::new();
+        let mut raw_u8: std::collections::HashMap<String, (Vec<usize>, Vec<u8>)> = std::collections::HashMap::new();
+        let mut scales: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
         let last_mask_idx = 2 * (cfg.mask_estimator_linears - 1);
-        SafeTensors::visit(path, |name, shape, data| {
-            let should_q8 = q8
-                && shape.len() == 2
-                && (name.ends_with(".to_qkv.weight")
-                    || name.ends_with(".to_gates.weight")
-                    || name.ends_with(".to_out.0.weight")
-                    || name.ends_with(".net.1.weight")
-                    || name.ends_with(".net.4.weight")
-                    || (name.starts_with("mask_estimators.")
-                        && name.ends_with(".weight")
-                        && name
-                            .rsplit('.')
-                            .nth(1)
-                            .and_then(|s| s.parse::<usize>().ok())
-                            .is_some_and(|idx| idx < last_mask_idx)));
-            if should_q8 {
-                let qm = crate::quant::QMatrix::quantize(&data, shape[0], shape[1]);
-                store.q8.insert(name, qm);
-            } else {
-                store.f32.insert(name, (shape, data));
+        SafeTensors::visit_raw(path, |name, shape, payload| {
+            match payload {
+                RawTensor::I8(bytes) => {
+                    raw_i8.insert(name, (shape, bytes));
+                }
+                RawTensor::U8(bytes) => {
+                    raw_u8.insert(name, (shape, bytes));
+                }
+                RawTensor::F32(data) => {
+                    if let Some(base) = name.strip_suffix(".scale") {
+                        scales.insert(base.to_string(), data);
+                        return Ok(());
+                    }
+                    let should_q8 = q8
+                        && shape.len() == 2
+                        && (name.ends_with(".to_qkv.weight")
+                            || name.ends_with(".to_gates.weight")
+                            || name.ends_with(".to_out.0.weight")
+                            || name.ends_with(".net.1.weight")
+                            || name.ends_with(".net.4.weight")
+                            || (name.starts_with("mask_estimators.")
+                                && name.ends_with(".weight")
+                                && name
+                                    .rsplit('.')
+                                    .nth(1)
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .is_some_and(|idx| idx < last_mask_idx)));
+                    if should_q8 {
+                        let qm = crate::quant::QMatrix::quantize(&data, shape[0], shape[1]);
+                        store.q8.insert(name, qm);
+                    } else {
+                        store.f32.insert(name, (shape, data));
+                    }
+                }
             }
             Ok(())
         })?;
+        for (name, (shape, data)) in raw_i8 {
+            if shape.len() != 2 {
+                return Err(format!("{name}: expected 2D I8 tensor, got {shape:?}"));
+            }
+            let sc = scales.remove(&name).ok_or_else(|| format!("missing scale tensor {name}.scale"))?;
+            store.q8.insert(name, crate::quant::QMatrix::from_i8(data, sc, shape[0], shape[1]));
+        }
+        for (name, (shape, packed)) in raw_u8 {
+            if shape.len() != 2 {
+                return Err(format!("{name}: expected 2D U8 Q4 tensor, got {shape:?}"));
+            }
+            let (rows, cols) = (shape[0], shape[1] * 2);
+            let sc = scales.remove(&name).ok_or_else(|| format!("missing scale tensor {name}.scale"))?;
+            store.q4.insert(name, crate::quant::Q4Matrix::from_packed(packed, sc, rows, cols));
+        }
+        if !scales.is_empty() {
+            let mut left: Vec<_> = scales.keys().cloned().collect();
+            left.sort();
+            return Err(format!("orphan scale tensors: {left:?}"));
+        }
         Ok(store)
     }
 
@@ -624,24 +673,28 @@ impl RawStore {
     }
 
     fn take_weight(&mut self, name: &str, rows: usize, cols: usize, q8: bool) -> Result<Weight, String> {
-        if q8 {
-            if let Some(qm) = self.q8.remove(name) {
-                if qm.rows != rows || qm.cols != cols {
-                    return Err(format!("{name}: shape [{}, {}], expected [{rows}, {cols}]", qm.rows, qm.cols));
-                }
-                return Ok(Weight::Q8(qm));
+        if let Some(q4) = self.q4.remove(name) {
+            if q4.rows != rows || q4.cols != cols {
+                return Err(format!("{name}: Q4 shape [{}, {}], expected [{rows}, {cols}]", q4.rows, q4.cols));
             }
+            return Ok(Weight::Q4(q4));
+        }
+        if let Some(qm) = self.q8.remove(name) {
+            if qm.rows != rows || qm.cols != cols {
+                return Err(format!("{name}: Q8 shape [{}, {}], expected [{rows}, {cols}]", qm.rows, qm.cols));
+            }
+            return Ok(Weight::Q8(qm));
         }
         let data = self.take_f32(name, &[rows, cols])?;
         Ok(Weight::from_f32(data, rows, cols, q8))
     }
 
     fn is_empty(&self) -> bool {
-        self.f32.is_empty() && self.q8.is_empty()
+        self.f32.is_empty() && self.q8.is_empty() && self.q4.is_empty()
     }
 
     fn leftover_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.f32.keys().chain(self.q8.keys()).cloned().collect();
+        let mut keys: Vec<String> = self.f32.keys().chain(self.q8.keys()).chain(self.q4.keys()).cloned().collect();
         keys.sort();
         keys
     }
@@ -650,16 +703,18 @@ impl RawStore {
 impl Block {
     fn load(st: &mut RawStore, p: &str, dim: usize, heads: usize, dim_head: usize, hidden: usize, norm_output: bool, q8: bool) -> Result<Self, String> {
         let inner = heads * dim_head;
-        let w_qkvg = if q8 {
-            let w_qkv = st.take_weight(&format!("{p}.layers.0.0.to_qkv.weight"), 3 * inner, dim, true)?;
-            let w_g = st.take_weight(&format!("{p}.layers.0.0.to_gates.weight"), heads, dim, true)?;
+        let qkv_name = format!("{p}.layers.0.0.to_qkv.weight");
+        let g_name = format!("{p}.layers.0.0.to_gates.weight");
+        let w_qkvg = if q8 || st.q8.contains_key(&qkv_name) {
+            let w_qkv = st.take_weight(&qkv_name, 3 * inner, dim, true)?;
+            let w_g = st.take_weight(&g_name, heads, dim, true)?;
             match (w_qkv, w_g) {
                 (Weight::Q8(a), Weight::Q8(b)) => Weight::Q8(a.concat_rows(b)),
-                _ => unreachable!(),
+                _ => return Err(format!("{qkv_name}: mixed weight precision in to_qkv/to_gates")),
             }
         } else {
-            let mut w = st.take_f32(&format!("{p}.layers.0.0.to_qkv.weight"), &[3 * inner, dim])?;
-            w.extend_from_slice(&st.take_f32(&format!("{p}.layers.0.0.to_gates.weight"), &[heads, dim])?);
+            let mut w = st.take_f32(&qkv_name, &[3 * inner, dim])?;
+            w.extend_from_slice(&st.take_f32(&g_name, &[heads, dim])?);
             Weight::F32(w)
         };
         let b = Block {
@@ -945,13 +1000,13 @@ impl Roformer {
                         i,
                         false,
                         &tb.attn_norm,
-                        tb.w_qkvg.as_f32().unwrap(),
+                        &tb.w_qkvg.to_f32().unwrap(),
                         &tb.b_gates,
-                        tb.w_out.as_f32().unwrap(),
+                        &tb.w_out.to_f32().unwrap(),
                         &tb.ff_norm,
-                        tb.w1.as_f32().unwrap(),
+                        &tb.w1.to_f32().unwrap(),
                         &tb.b1,
-                        tb.w2.as_f32().unwrap(),
+                        &tb.w2.to_f32().unwrap(),
                         &tb.b2,
                         tb.out_norm.as_deref(),
                     );
@@ -959,13 +1014,13 @@ impl Roformer {
                         i,
                         true,
                         &fb.attn_norm,
-                        fb.w_qkvg.as_f32().unwrap(),
+                        &fb.w_qkvg.to_f32().unwrap(),
                         &fb.b_gates,
-                        fb.w_out.as_f32().unwrap(),
+                        &fb.w_out.to_f32().unwrap(),
                         &fb.ff_norm,
-                        fb.w1.as_f32().unwrap(),
+                        &fb.w1.to_f32().unwrap(),
                         &fb.b1,
-                        fb.w2.as_f32().unwrap(),
+                        &fb.w2.to_f32().unwrap(),
                         &fb.b2,
                         fb.out_norm.as_deref(),
                     );
