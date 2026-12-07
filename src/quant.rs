@@ -146,6 +146,11 @@ fn quantize_rows_i8(a: &[f32], m: usize, k: usize, aq: &mut Vec<i8>, scales: &mu
         unsafe { neon_sdot::quantize_rows_i8(a, m, k, aq, scales) };
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if crate::ops::avx2_fma() {
+        unsafe { avx2_i8::quantize_rows_i8(a, m, k, aq, scales) };
+        return;
+    }
     #[cfg(not(target_arch = "aarch64"))]
     quantize_rows_i8_scalar(a, m, k, aq, scales);
 }
@@ -446,26 +451,74 @@ mod avx2_i8 {
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    unsafe fn hsum_epi32(v: __m256i) -> i32 {
+    pub unsafe fn quantize_rows_i8(a: &[f32], m: usize, k: usize, aq: &mut [i8], scales: &mut [f32]) {
         unsafe {
-            let hi = _mm256_extracti128_si256::<1>(v);
-            let lo = _mm256_castsi256_si128(v);
-            let s4 = _mm_add_epi32(lo, hi);
-            let s2 = _mm_add_epi32(s4, _mm_shuffle_epi32::<0b01_00_11_10>(s4));
-            let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32::<0b00_00_00_01>(s2));
-            _mm_cvtsi128_si32(s1)
+            let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+            let lo = _mm256_set1_epi32(-127);
+            let hi = _mm256_set1_epi32(127);
+            let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            for r in 0..m {
+                let sp = a.as_ptr().add(r * k);
+                let dp = aq.as_mut_ptr().add(r * k);
+                let mut mx0 = _mm256_setzero_ps();
+                let mut mx1 = mx0;
+                let mut l = 0;
+                while l + 16 <= k {
+                    mx0 = _mm256_max_ps(mx0, _mm256_and_ps(_mm256_loadu_ps(sp.add(l)), abs_mask));
+                    mx1 = _mm256_max_ps(mx1, _mm256_and_ps(_mm256_loadu_ps(sp.add(l + 8)), abs_mask));
+                    l += 16;
+                }
+                let mx = _mm256_max_ps(mx0, mx1);
+                let m128 = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps::<1>(mx));
+                let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+                let m32 = _mm_max_ss(m64, _mm_shuffle_ps::<1>(m64, m64));
+                let mut max_abs = _mm_cvtss_f32(m32);
+                while l < k {
+                    max_abs = max_abs.max((*sp.add(l)).abs());
+                    l += 1;
+                }
+                let (scale, inv) = if max_abs > 0.0 { (max_abs / 127.0, 127.0 / max_abs) } else { (0.0, 0.0) };
+                scales[r] = scale;
+                let vinv = _mm256_set1_ps(inv);
+                let mut l = 0;
+                while l + 32 <= k {
+                    let q0 = _mm256_max_epi32(_mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(sp.add(l)), vinv)), hi), lo);
+                    let q1 = _mm256_max_epi32(_mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(sp.add(l + 8)), vinv)), hi), lo);
+                    let q2 = _mm256_max_epi32(_mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(sp.add(l + 16)), vinv)), hi), lo);
+                    let q3 = _mm256_max_epi32(_mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(sp.add(l + 24)), vinv)), hi), lo);
+                    // packs_epi32 / packs_epi16 operate per 128-bit lane; permute32 restores linear order.
+                    let p01 = _mm256_packs_epi32(q0, q1);
+                    let p23 = _mm256_packs_epi32(q2, q3);
+                    let p = _mm256_packs_epi16(p01, p23);
+                    let fixed = _mm256_permutevar8x32_epi32(p, perm);
+                    _mm256_storeu_si256(dp.add(l) as *mut __m256i, fixed);
+                    l += 32;
+                }
+                while l < k {
+                    *dp.add(l) = (*sp.add(l) * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+                    l += 1;
+                }
+            }
         }
     }
 
     #[target_feature(enable = "avx2,fma")]
     #[inline]
+    unsafe fn hsum_epi32(v: __m256i) -> i32 {
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let lo = _mm256_castsi256_si128(v);
+        let s4 = _mm_add_epi32(lo, hi);
+        let s2 = _mm_add_epi32(s4, _mm_shuffle_epi32::<0b01_00_11_10>(s4));
+        let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32::<0b00_00_00_01>(s2));
+        _mm_cvtsi128_si32(s1)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
     unsafe fn dot32(a_abs: __m256i, a_raw: __m256i, b: __m256i, ones: __m256i) -> __m256i {
-        unsafe {
-            let b_signed = _mm256_sign_epi8(b, a_raw);
-            let p16 = _mm256_maddubs_epi16(a_abs, b_signed);
-            _mm256_madd_epi16(p16, ones)
-        }
+        let b_signed = _mm256_sign_epi8(b, a_raw);
+        let p16 = _mm256_maddubs_epi16(a_abs, b_signed);
+        _mm256_madd_epi16(p16, ones)
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -520,23 +573,33 @@ mod avx2_i8 {
                             c13 = _mm256_add_epi32(c13, dot32(aa1, va1, vb3, ones));
                             l += 32;
                         }
-                        let mut s00 = hsum_epi32(c00); let mut s01 = hsum_epi32(c01); let mut s02 = hsum_epi32(c02); let mut s03 = hsum_epi32(c03);
-                        let mut s10 = hsum_epi32(c10); let mut s11 = hsum_epi32(c11); let mut s12 = hsum_epi32(c12); let mut s13 = hsum_epi32(c13);
-                        while l < k {
-                            let (x0, x1) = (*a0.add(l) as i32, *a1.add(l) as i32);
-                            let (y0, y1, y2, y3) = (*b0.add(l) as i32, *b1.add(l) as i32, *b2.add(l) as i32, *b3.add(l) as i32);
-                            s00 += x0 * y0; s01 += x0 * y1; s02 += x0 * y2; s03 += x0 * y3;
-                            s10 += x1 * y0; s11 += x1 * y1; s12 += x1 * y2; s13 += x1 * y3;
-                            l += 1;
+                        if l == k {
+                            let p0 = _mm256_hadd_epi32(_mm256_hadd_epi32(c00, c01), _mm256_hadd_epi32(c02, c03));
+                            let p1 = _mm256_hadd_epi32(_mm256_hadd_epi32(c10, c11), _mm256_hadd_epi32(c12, c13));
+                            let r0 = _mm_add_epi32(_mm256_castsi256_si128(p0), _mm256_extracti128_si256::<1>(p0));
+                            let r1 = _mm_add_epi32(_mm256_castsi256_si128(p1), _mm256_extracti128_si256::<1>(p1));
+                            let sbv = _mm_loadu_ps(sb.as_ptr().add(j));
+                            _mm_storeu_ps(op.add(i * n + j), _mm_mul_ps(_mm_cvtepi32_ps(r0), _mm_mul_ps(_mm_set1_ps(sa0), sbv)));
+                            _mm_storeu_ps(op.add((i + 1) * n + j), _mm_mul_ps(_mm_cvtepi32_ps(r1), _mm_mul_ps(_mm_set1_ps(sa1), sbv)));
+                        } else {
+                            let mut s00 = hsum_epi32(c00); let mut s01 = hsum_epi32(c01); let mut s02 = hsum_epi32(c02); let mut s03 = hsum_epi32(c03);
+                            let mut s10 = hsum_epi32(c10); let mut s11 = hsum_epi32(c11); let mut s12 = hsum_epi32(c12); let mut s13 = hsum_epi32(c13);
+                            while l < k {
+                                let (x0, x1) = (*a0.add(l) as i32, *a1.add(l) as i32);
+                                let (y0, y1, y2, y3) = (*b0.add(l) as i32, *b1.add(l) as i32, *b2.add(l) as i32, *b3.add(l) as i32);
+                                s00 += x0 * y0; s01 += x0 * y1; s02 += x0 * y2; s03 += x0 * y3;
+                                s10 += x1 * y0; s11 += x1 * y1; s12 += x1 * y2; s13 += x1 * y3;
+                                l += 1;
+                            }
+                            *op.add(i * n + j) = s00 as f32 * (sa0 * sb[j]);
+                            *op.add(i * n + j + 1) = s01 as f32 * (sa0 * sb[j + 1]);
+                            *op.add(i * n + j + 2) = s02 as f32 * (sa0 * sb[j + 2]);
+                            *op.add(i * n + j + 3) = s03 as f32 * (sa0 * sb[j + 3]);
+                            *op.add((i + 1) * n + j) = s10 as f32 * (sa1 * sb[j]);
+                            *op.add((i + 1) * n + j + 1) = s11 as f32 * (sa1 * sb[j + 1]);
+                            *op.add((i + 1) * n + j + 2) = s12 as f32 * (sa1 * sb[j + 2]);
+                            *op.add((i + 1) * n + j + 3) = s13 as f32 * (sa1 * sb[j + 3]);
                         }
-                        *op.add(i * n + j) = s00 as f32 * (sa0 * sb[j]);
-                        *op.add(i * n + j + 1) = s01 as f32 * (sa0 * sb[j + 1]);
-                        *op.add(i * n + j + 2) = s02 as f32 * (sa0 * sb[j + 2]);
-                        *op.add(i * n + j + 3) = s03 as f32 * (sa0 * sb[j + 3]);
-                        *op.add((i + 1) * n + j) = s10 as f32 * (sa1 * sb[j]);
-                        *op.add((i + 1) * n + j + 1) = s11 as f32 * (sa1 * sb[j + 1]);
-                        *op.add((i + 1) * n + j + 2) = s12 as f32 * (sa1 * sb[j + 2]);
-                        *op.add((i + 1) * n + j + 3) = s13 as f32 * (sa1 * sb[j + 3]);
                         j += 4;
                     }
                     while j < j_end {

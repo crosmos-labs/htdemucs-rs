@@ -1,6 +1,5 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -264,12 +263,12 @@ kernel void flash_attn_dh64_f16(
     const ulong k_col = inner + hd * 64;
     const ulong v_col = 2 * inner + hd * 64;
 
-    // Threadgroup scratch (22 KB total: fits easily in 32 KB Apple Silicon threadgroup RAM)
-    threadgroup half K_tile[BC][64];
-    threadgroup half V_tile[BC][64];
+    // Threadgroup scratch (14.0 KB total <= 16 KB: allows 2 threadgroups/core on Apple Silicon!)
+    constexpr uint K_STRIDE = 64;
+    threadgroup half K_tile[BC][K_STRIDE];
+    threadgroup half V_tile[BC][K_STRIDE];
     threadgroup float S_tile[BR][BC];
     threadgroup half P_tile[BR][BC];
-    threadgroup float O_tile[BR][64];
     threadgroup uint sg_rescale[4];
     // Load Q into K_tile temporarily (before K loop!) to save 4 KB threadgroup memory!
     {
@@ -296,7 +295,7 @@ kernel void flash_attn_dh64_f16(
     simdgroup_half8x8 q_mat[8];
     uint sg_row0 = simd_id * 8;
     for (uint d = 0; d < 8; ++d) {
-        simdgroup_load(q_mat[d], &K_tile[sg_row0][d * 8], 64);
+        simdgroup_load(q_mat[d], &K_tile[sg_row0][d * 8], K_STRIDE);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -354,7 +353,7 @@ kernel void flash_attn_dh64_f16(
         for (uint d = 0; d < 8; ++d) {
             for (uint c = 0; c < 4; ++c) {
                 simdgroup_half8x8 k_mat;
-                simdgroup_load(k_mat, &K_tile[c * 8][d * 8], 64, ulong2(0, 0), true);
+                simdgroup_load(k_mat, &K_tile[c * 8][d * 8], K_STRIDE, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(s_mat[c], q_mat[d], k_mat, s_mat[c]);
             }
         }
@@ -390,25 +389,27 @@ kernel void flash_attn_dh64_f16(
         m_i = m_new;
 
         // Rescale O once per 32-key tile, only if any row in the threadgroup updated its max!
-        // Uniform across all 4 simdgroups so threadgroup_barrier is always convergent.
+        // Reuses S_tile (32x32) in two 32-col halves so threadgroup memory stays <= 14 KB (2x occupancy).
         if (k0 > k_lo) {
             bool my_need = simd_any(alpha != 1.0f);
             if (simd_lane == 0) sg_rescale[simd_id] = my_need ? 1u : 0u;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if ((sg_rescale[0] | sg_rescale[1] | sg_rescale[2] | sg_rescale[3]) != 0u) {
-                for (uint d = 0; d < 8; ++d) {
-                    simdgroup_store(o_mat[d], &O_tile[sg_row0][d * 8], 64);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                threadgroup float4 *orow = (threadgroup float4 *)(&O_tile[r_tg][0]);
-                uint d4 = l4 * 4;
-                orow[d4 + 0] *= alpha;
-                orow[d4 + 1] *= alpha;
-                orow[d4 + 2] *= alpha;
-                orow[d4 + 3] *= alpha;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint d = 0; d < 8; ++d) {
-                    simdgroup_load(o_mat[d], &O_tile[sg_row0][d * 8], 64);
+                threadgroup float4 *orow = (threadgroup float4 *)(&S_tile[r_tg][0]);
+                uint d4 = l4 * 2;
+                for (uint h = 0; h < 2; ++h) {
+                    uint db = h * 4;
+                    for (uint d = 0; d < 4; ++d) {
+                        simdgroup_store(o_mat[db + d], &S_tile[sg_row0][d * 8], 32);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    orow[d4 + 0] *= alpha;
+                    orow[d4 + 1] *= alpha;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint d = 0; d < 4; ++d) {
+                        simdgroup_load(o_mat[db + d], &S_tile[sg_row0][d * 8], 32);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
         }
@@ -420,31 +421,35 @@ kernel void flash_attn_dh64_f16(
             simdgroup_load(p_mat, &P_tile[sg_row0][c * 8], BC);
             for (uint d = 0; d < 8; ++d) {
                 simdgroup_half8x8 v_mat;
-                simdgroup_load(v_mat, &V_tile[c * 8][d * 8], 64);
+                simdgroup_load(v_mat, &V_tile[c * 8][d * 8], K_STRIDE);
                 simdgroup_multiply_accumulate(o_mat[d], p_mat, v_mat, o_mat[d]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Store O into O_tile, apply fused (1/l_i) * sigmoid(gate + b_gate), write half4 to ao!
-    for (uint d = 0; d < 8; ++d) {
-        simdgroup_store(o_mat[d], &O_tile[sg_row0][d * 8], 64);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    // Store O through S_tile in two 32-col halves, apply fused (1/l_i) * sigmoid(gate + b_gate), write half4 to ao!
     uint q_pos = q_block + r_tg;
+    float scale = 0.0f;
     if (q_pos < seq_len) {
         float g_raw = float(big[(seq_base + q_pos) * wq + 3 * inner + hd]) + b_gates[hd];
         float gate = 1.0f / (1.0f + fast::exp2(-g_raw * LOG2E));
-        float scale = gate / max(l_i, 1e-30f);
-        threadgroup const float4 *osrc = (threadgroup const float4 *)(&O_tile[r_tg][0]);
-        device half4 *odst = (device half4 *)(ao + (seq_base + q_pos) * inner + q_col);
-        uint d4 = l4 * 4;
-        odst[d4 + 0] = half4(osrc[d4 + 0] * scale);
-        odst[d4 + 1] = half4(osrc[d4 + 1] * scale);
-        odst[d4 + 2] = half4(osrc[d4 + 2] * scale);
-        odst[d4 + 3] = half4(osrc[d4 + 3] * scale);
+        scale = gate / max(l_i, 1e-30f);
+    }
+    threadgroup const float4 *osrc = (threadgroup const float4 *)(&S_tile[r_tg][0]);
+    device half4 *odst = (device half4 *)(ao + (seq_base + min(q_pos, seq_len - 1)) * inner + q_col);
+    uint d4 = l4 * 2;
+    for (uint h = 0; h < 2; ++h) {
+        uint db = h * 4;
+        for (uint d = 0; d < 4; ++d) {
+            simdgroup_store(o_mat[db + d], &S_tile[sg_row0][d * 8], 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (q_pos < seq_len) {
+            odst[h * 8 + d4 + 0] = half4(osrc[d4 + 0] * scale);
+            odst[h * 8 + d4 + 1] = half4(osrc[d4 + 1] * scale);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -464,6 +469,135 @@ kernel void transpose_abd_f16(
         dst[((ulong)b * A + a) * D4 + d] = src[((ulong)a * B + b) * D4 + d];
     }
 }
+
+// High-throughput 64x64x32 hardware simdgroup_matrix FP16 GEMM: C (M, N) = A (M, K) @ B (N, K)^T
+// K must be a multiple of 32 (all RoFormer layers: 256, 384, 512, 1024, 1536), N multiple of 4.
+// mode 0: C = acc
+// mode 1: C = GELU(acc + bias)           (fused W1 + b1 + GELU)
+// mode 2: C += acc + bias                (fused W2 + residual add + b2)
+// Threadgroup: 128 threads = 4 simdgroups (2x2 grid of 32x32 tiles), 12 KB threadgroup RAM (2x occupancy).
+// Grid: (ceil(N / 64), ceil(M / 64), 1)
+kernel void gemm_f16_nt(
+    device const half *A [[buffer(0)]],
+    device const half *B [[buffer(1)]],
+    device half *C [[buffer(2)]],
+    device const float *bias [[buffer(3)]],
+    constant uint &M [[buffer(4)]],
+    constant uint &N [[buffer(5)]],
+    constant uint &K [[buffer(6)]],
+    constant uint &mode [[buffer(7)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    const uint n0 = tg_id.x * 64;
+    const uint m0 = tg_id.y * 64;
+
+    constexpr uint S_STRIDE = 32;
+    threadgroup half As[64][S_STRIDE];
+    threadgroup half Bs[64][S_STRIDE];
+    threadgroup float Cs[4][8][32];
+
+    const uint sg_m = (simd_id >> 1) * 32;
+    const uint sg_n = (simd_id & 1) * 32;
+
+    simdgroup_float8x8 acc[4][4];
+    for (uint im = 0; im < 4; ++im) {
+        for (uint in = 0; in < 4; ++in) {
+            acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    const uint lr = tid >> 1;          // 0..63
+    const uint lc4 = (tid & 1) * 4;    // 0 or 4 (half4 units -> 16 halfs per thread)
+    const uint a_row = m0 + lr;
+    const uint b_row = n0 + lr;
+    const bool a_ok = a_row < M;
+    const bool b_ok = b_row < N;
+    const ulong a_base = (ulong)min(a_row, M - 1) * K;
+    const ulong b_base = (ulong)min(b_row, N - 1) * K;
+
+    for (uint k0 = 0; k0 < K; k0 += 32) {
+        threadgroup half4 *at = (threadgroup half4 *)(&As[lr][0]);
+        threadgroup half4 *bt = (threadgroup half4 *)(&Bs[lr][0]);
+        if (a_ok) {
+            device const half4 *ap = (device const half4 *)(A + a_base + k0);
+            at[lc4 + 0] = ap[lc4 + 0];
+            at[lc4 + 1] = ap[lc4 + 1];
+            at[lc4 + 2] = ap[lc4 + 2];
+            at[lc4 + 3] = ap[lc4 + 3];
+        } else {
+            at[lc4 + 0] = half4(0); at[lc4 + 1] = half4(0);
+            at[lc4 + 2] = half4(0); at[lc4 + 3] = half4(0);
+        }
+        if (b_ok) {
+            device const half4 *bp = (device const half4 *)(B + b_base + k0);
+            bt[lc4 + 0] = bp[lc4 + 0];
+            bt[lc4 + 1] = bp[lc4 + 1];
+            bt[lc4 + 2] = bp[lc4 + 2];
+            bt[lc4 + 3] = bp[lc4 + 3];
+        } else {
+            bt[lc4 + 0] = half4(0); bt[lc4 + 1] = half4(0);
+            bt[lc4 + 2] = half4(0); bt[lc4 + 3] = half4(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_half8x8 am[4];
+            simdgroup_half8x8 bm[4];
+            for (uint im = 0; im < 4; ++im) {
+                simdgroup_load(am[im], &As[sg_m + im * 8][kk], S_STRIDE);
+            }
+            for (uint in = 0; in < 4; ++in) {
+                simdgroup_load(bm[in], &Bs[sg_n + in * 8][kk], S_STRIDE, ulong2(0, 0), true);
+            }
+            for (uint im = 0; im < 4; ++im) {
+                for (uint in = 0; in < 4; ++in) {
+                    simdgroup_multiply_accumulate(acc[im][in], am[im], bm[in], acc[im][in]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Epilogue: 4 passes of 8x32 per simdgroup through Cs[simd_id], coalesced half4 stores.
+    const uint er = simd_lane >> 2;   // 0..7
+    const uint ec4 = (simd_lane & 3) * 2; // 0, 2, 4, 6 (half4 units -> 8 elems per lane)
+    const uint gc_col = n0 + sg_n + ec4 * 4;
+    for (uint im = 0; im < 4; ++im) {
+        for (uint in = 0; in < 4; ++in) {
+            simdgroup_store(acc[im][in], &Cs[simd_id][0][in * 8], 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint gr = m0 + sg_m + im * 8 + er;
+        if (gr < M && gc_col < N) {
+            threadgroup const float4 *src4 = (threadgroup const float4 *)(&Cs[simd_id][er][0]);
+            device half4 *dst4 = (device half4 *)(C + (ulong)gr * N + gc_col);
+            float4 v0 = src4[ec4 + 0];
+            float4 v1 = src4[ec4 + 1];
+            if (mode == 0u) {
+                dst4[0] = half4(v0);
+                if (gc_col + 4 < N) dst4[1] = half4(v1);
+            } else if (mode == 1u) {
+                device const float4 *b4 = (device const float4 *)(bias + gc_col);
+                float4 x0 = v0 + b4[0];
+                dst4[0] = half4(gelu_exact(x0.x), gelu_exact(x0.y), gelu_exact(x0.z), gelu_exact(x0.w));
+                if (gc_col + 4 < N) {
+                    float4 x1 = v1 + b4[1];
+                    dst4[1] = half4(gelu_exact(x1.x), gelu_exact(x1.y), gelu_exact(x1.z), gelu_exact(x1.w));
+                }
+            } else {
+                device const float4 *b4 = (device const float4 *)(bias + gc_col);
+                dst4[0] = half4(float4(dst4[0]) + v0 + b4[0]);
+                if (gc_col + 4 < N) {
+                    dst4[1] = half4(float4(dst4[1]) + v1 + b4[1]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 )MSL";
 
 typedef struct {
@@ -477,11 +611,6 @@ typedef struct {
     id<MTLBuffer> w2;        // f16 (dim, hidden)
     id<MTLBuffer> b2;        // f32 (dim)
     id<MTLBuffer> out_norm;  // optional f32 (dim)
-
-    MPSMatrix *mw_qkvg;
-    MPSMatrix *mw_out;
-    MPSMatrix *mw1;
-    MPSMatrix *mw2;
 } MetalBlock;
 
 typedef struct {
@@ -497,6 +626,7 @@ typedef struct {
     id<MTLComputePipelineState> p_rope;
     id<MTLComputePipelineState> p_flash_attn;
     id<MTLComputePipelineState> p_transpose;
+    id<MTLComputePipelineState> p_gemm;
 
     uint32_t depth;
     uint32_t dim;
@@ -523,17 +653,6 @@ typedef struct {
     id<MTLBuffer> buf_sin_t;
     id<MTLBuffer> buf_cos_f;
     id<MTLBuffer> buf_sin_f;
-
-    MPSMatrix *m_h;
-    MPSMatrix *m_big_wq;
-    MPSMatrix *m_big_hid;
-    MPSMatrix *m_ao;
-    MPSMatrix *m_o;
-
-    MPSMatrixMultiplication *mm_qkvg;
-    MPSMatrixMultiplication *mm_out;
-    MPSMatrixMultiplication *mm_w1;
-    MPSMatrixMultiplication *mm_w2;
 } MetalRoformer;
 
 static id<MTLBuffer> make_f32_buf(id<MTLDevice> dev, const float *data, size_t count) {
@@ -609,7 +728,8 @@ extern "C" void *metal_roformer_create(
         ctx->p_rope = make_pso(dev, lib, @"rope_qkv_f16");
         ctx->p_flash_attn = make_pso(dev, lib, @"flash_attn_dh64_f16");
         ctx->p_transpose = make_pso(dev, lib, @"transpose_abd_f16");
-        if (!ctx->p_flash_attn || !ctx->p_rms_norm || !ctx->p_bias_gelu) {
+        ctx->p_gemm = make_pso(dev, lib, @"gemm_f16_nt");
+        if (!ctx->p_flash_attn || !ctx->p_rms_norm || !ctx->p_bias_gelu || !ctx->p_gemm) {
             free(ctx);
             return NULL;
         }
@@ -657,10 +777,6 @@ extern "C" void metal_roformer_set_block(
         if (out_norm) {
             b->out_norm = make_f32_buf(dev, out_norm, dim);
         }
-        b->mw_qkvg = [[MPSMatrix alloc] initWithBuffer:b->w_qkvg descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:wq_pad columns:dim rowBytes:dim * 2 dataType:MPSDataTypeFloat16]];
-        b->mw_out  = [[MPSMatrix alloc] initWithBuffer:b->w_out descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:dim columns:inner rowBytes:inner * 2 dataType:MPSDataTypeFloat16]];
-        b->mw1     = [[MPSMatrix alloc] initWithBuffer:b->w1 descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:hidden columns:dim rowBytes:dim * 2 dataType:MPSDataTypeFloat16]];
-        b->mw2     = [[MPSMatrix alloc] initWithBuffer:b->w2 descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:dim columns:hidden rowBytes:hidden * 2 dataType:MPSDataTypeFloat16]];
     }
 }
 
@@ -691,17 +807,23 @@ static void ensure_scratch(
     ctx->buf_sin_t = make_f32_buf(dev, sin_t, (size_t)frames * half_dh);
     ctx->buf_cos_f = make_f32_buf(dev, cos_f, (size_t)ctx->nb * half_dh);
     ctx->buf_sin_f = make_f32_buf(dev, sin_f, (size_t)ctx->nb * half_dh);
+}
 
-    ctx->m_h       = [[MPSMatrix alloc] initWithBuffer:ctx->buf_h descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:N columns:dim rowBytes:dim * 2 dataType:MPSDataTypeFloat16]];
-    ctx->m_big_wq  = [[MPSMatrix alloc] initWithBuffer:ctx->buf_big descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:N columns:wq rowBytes:wq * 2 dataType:MPSDataTypeFloat16]];
-    ctx->m_big_hid = [[MPSMatrix alloc] initWithBuffer:ctx->buf_big descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:N columns:ctx->hidden rowBytes:ctx->hidden * 2 dataType:MPSDataTypeFloat16]];
-    ctx->m_ao      = [[MPSMatrix alloc] initWithBuffer:ctx->buf_ao descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:N columns:inner rowBytes:inner * 2 dataType:MPSDataTypeFloat16]];
-    ctx->m_o       = [[MPSMatrix alloc] initWithBuffer:ctx->buf_o descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:N columns:dim rowBytes:dim * 2 dataType:MPSDataTypeFloat16]];
-
-    ctx->mm_qkvg = [[MPSMatrixMultiplication alloc] initWithDevice:dev transposeLeft:NO transposeRight:YES resultRows:N resultColumns:wq interiorColumns:dim alpha:1.0 beta:0.0];
-    ctx->mm_out  = [[MPSMatrixMultiplication alloc] initWithDevice:dev transposeLeft:NO transposeRight:YES resultRows:N resultColumns:dim interiorColumns:inner alpha:1.0 beta:0.0];
-    ctx->mm_w1   = [[MPSMatrixMultiplication alloc] initWithDevice:dev transposeLeft:NO transposeRight:YES resultRows:N resultColumns:ctx->hidden interiorColumns:dim alpha:1.0 beta:0.0];
-    ctx->mm_w2   = [[MPSMatrixMultiplication alloc] initWithDevice:dev transposeLeft:NO transposeRight:YES resultRows:N resultColumns:dim interiorColumns:ctx->hidden alpha:1.0 beta:0.0];
+static void dispatch_gemm(
+    MetalRoformer *ctx, id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> A, id<MTLBuffer> B, id<MTLBuffer> C, id<MTLBuffer> bias,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t mode)
+{
+    [enc setComputePipelineState:ctx->p_gemm];
+    [enc setBuffer:A offset:0 atIndex:0];
+    [enc setBuffer:B offset:0 atIndex:1];
+    [enc setBuffer:C offset:0 atIndex:2];
+    [enc setBuffer:(bias ? bias : A) offset:0 atIndex:3];
+    [enc setBytes:&M length:sizeof(M) atIndex:4];
+    [enc setBytes:&N length:sizeof(N) atIndex:5];
+    [enc setBytes:&K length:sizeof(K) atIndex:6];
+    [enc setBytes:&mode length:sizeof(mode) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 static void encode_block(
@@ -715,112 +837,173 @@ static void encode_block(
     uint32_t heads = ctx->heads;
     uint32_t inner = heads * ctx->dim_head;
     uint32_t wq = align32(3 * inner + heads);
-    uint32_t hidden4 = ctx->hidden >> 2;
     uint32_t half_dh = ctx->dim_head / 2;
     float scale = sqrtf((float)dim);
 
+    // Entire transformer block in ONE single MTLComputeCommandEncoder (zero MPS handoff overhead!)
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
     // 1. RMSNorm(x) -> h
-    {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:ctx->p_rms_norm];
-        [enc setBuffer:buf_x offset:0 atIndex:0];
-        [enc setBuffer:ctx->buf_h offset:0 atIndex:1];
-        [enc setBuffer:blk->attn_norm offset:0 atIndex:2];
-        [enc setBytes:&dim4 length:sizeof(dim4) atIndex:3];
-        [enc setBytes:&scale length:sizeof(scale) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc endEncoding];
-    }
+    [enc setComputePipelineState:ctx->p_rms_norm];
+    [enc setBuffer:buf_x offset:0 atIndex:0];
+    [enc setBuffer:ctx->buf_h offset:0 atIndex:1];
+    [enc setBuffer:blk->attn_norm offset:0 atIndex:2];
+    [enc setBytes:&dim4 length:sizeof(dim4) atIndex:3];
+    [enc setBytes:&scale length:sizeof(scale) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    // 2. big = h @ W_qkvg^T
-    [ctx->mm_qkvg encodeToCommandBuffer:cb leftMatrix:ctx->m_h rightMatrix:blk->mw_qkvg resultMatrix:ctx->m_big_wq];
+    // 2. big = h @ W_qkvg^T (custom 64x64 simdgroup_matrix FP16 GEMM)
+    dispatch_gemm(ctx, enc, ctx->buf_h, blk->w_qkvg, ctx->buf_big, nil, N, wq, dim, 0);
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    // 3. RoPE on Q, K + 4. simdgroup_matrix FlashAttention + fused gate -> ao
-    {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:ctx->p_rope];
-        [enc setBuffer:ctx->buf_big offset:0 atIndex:0];
-        [enc setBuffer:buf_cos offset:0 atIndex:1];
-        [enc setBuffer:buf_sin offset:0 atIndex:2];
-        [enc setBytes:&seq_len length:sizeof(seq_len) atIndex:3];
-        [enc setBytes:&wq length:sizeof(wq) atIndex:4];
-        [enc setBytes:&inner length:sizeof(inner) atIndex:5];
-        [enc setBytes:&half_dh length:sizeof(half_dh) atIndex:6];
-        uint32_t pairs = heads * half_dh;
-        [enc dispatchThreads:MTLSizeMake(pairs, seq_len, nseq) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    // 3. RoPE on Q, K
+    [enc setComputePipelineState:ctx->p_rope];
+    [enc setBuffer:ctx->buf_big offset:0 atIndex:0];
+    [enc setBuffer:buf_cos offset:0 atIndex:1];
+    [enc setBuffer:buf_sin offset:0 atIndex:2];
+    [enc setBytes:&seq_len length:sizeof(seq_len) atIndex:3];
+    [enc setBytes:&wq length:sizeof(wq) atIndex:4];
+    [enc setBytes:&inner length:sizeof(inner) atIndex:5];
+    [enc setBytes:&half_dh length:sizeof(half_dh) atIndex:6];
+    uint32_t pairs = heads * half_dh;
+    [enc dispatchThreads:MTLSizeMake(pairs, seq_len, nseq) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        [enc setComputePipelineState:ctx->p_flash_attn];
-        [enc setBuffer:ctx->buf_big offset:0 atIndex:0];
-        [enc setBuffer:blk->b_gates offset:0 atIndex:1];
-        [enc setBuffer:ctx->buf_ao offset:0 atIndex:2];
-        [enc setBytes:&seq_len length:sizeof(seq_len) atIndex:3];
-        [enc setBytes:&wq length:sizeof(wq) atIndex:4];
-        [enc setBytes:&inner length:sizeof(inner) atIndex:5];
-        [enc setBytes:&window length:sizeof(window) atIndex:6];
-        uint32_t q_blocks = (seq_len + 31) / 32;
-        [enc dispatchThreadgroups:MTLSizeMake(q_blocks, heads, nseq) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [enc endEncoding];
-    }
+    // 4. simdgroup_matrix FlashAttention + fused gate -> ao
+    [enc setComputePipelineState:ctx->p_flash_attn];
+    [enc setBuffer:ctx->buf_big offset:0 atIndex:0];
+    [enc setBuffer:blk->b_gates offset:0 atIndex:1];
+    [enc setBuffer:ctx->buf_ao offset:0 atIndex:2];
+    [enc setBytes:&seq_len length:sizeof(seq_len) atIndex:3];
+    [enc setBytes:&wq length:sizeof(wq) atIndex:4];
+    [enc setBytes:&inner length:sizeof(inner) atIndex:5];
+    [enc setBytes:&window length:sizeof(window) atIndex:6];
+    uint32_t q_blocks = (seq_len + 31) / 32;
+    [enc dispatchThreadgroups:MTLSizeMake(q_blocks, heads, nseq) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     // 5. o = ao @ W_out^T
-    [ctx->mm_out encodeToCommandBuffer:cb leftMatrix:ctx->m_ao rightMatrix:blk->mw_out resultMatrix:ctx->m_o];
+    dispatch_gemm(ctx, enc, ctx->buf_ao, blk->w_out, ctx->buf_o, nil, N, dim, inner, 0);
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     // 6. Fused x += o and h = RMSNorm(x, ff_norm)
-    {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:ctx->p_add_rms_norm];
+    [enc setComputePipelineState:ctx->p_add_rms_norm];
+    [enc setBuffer:buf_x offset:0 atIndex:0];
+    [enc setBuffer:ctx->buf_o offset:0 atIndex:1];
+    [enc setBuffer:ctx->buf_h offset:0 atIndex:2];
+    [enc setBuffer:blk->ff_norm offset:0 atIndex:3];
+    [enc setBytes:&dim4 length:sizeof(dim4) atIndex:4];
+    [enc setBytes:&scale length:sizeof(scale) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    // 7+8. FUSED f = GELU(h @ W1^T + b1) (eliminates bias_gelu kernel + DRAM roundtrip!)
+    dispatch_gemm(ctx, enc, ctx->buf_h, blk->w1, ctx->buf_big, blk->b1, N, ctx->hidden, dim, 1);
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    // 9+10. If no out_norm (Mega): FUSED x += f @ W2^T + b2 (eliminates buf_o write+read!)
+    //       If out_norm (Kim): o = f @ W2^T, then fused residual_bias_and_outnorm_f16.
+    if (ctx->has_out_norm && blk->out_norm) {
+        dispatch_gemm(ctx, enc, ctx->buf_big, blk->w2, ctx->buf_o, nil, N, dim, ctx->hidden, 0);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:ctx->p_res_bias_norm];
         [enc setBuffer:buf_x offset:0 atIndex:0];
         [enc setBuffer:ctx->buf_o offset:0 atIndex:1];
-        [enc setBuffer:ctx->buf_h offset:0 atIndex:2];
-        [enc setBuffer:blk->ff_norm offset:0 atIndex:3];
+        [enc setBuffer:blk->b2 offset:0 atIndex:2];
+        [enc setBuffer:blk->out_norm offset:0 atIndex:3];
         [enc setBytes:&dim4 length:sizeof(dim4) atIndex:4];
         [enc setBytes:&scale length:sizeof(scale) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc endEncoding];
+    } else {
+        dispatch_gemm(ctx, enc, ctx->buf_big, blk->w2, buf_x, blk->b2, N, dim, ctx->hidden, 2);
     }
+    [enc endEncoding];
+}
 
-    // 7. f = h @ W1^T
-    [ctx->mm_w1 encodeToCommandBuffer:cb leftMatrix:ctx->m_h rightMatrix:blk->mw1 resultMatrix:ctx->m_big_hid];
-
-    // 8. 2D vectorized bias + GELU
-    {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:ctx->p_bias_gelu];
-        [enc setBuffer:ctx->buf_big offset:0 atIndex:0];
-        [enc setBuffer:blk->b1 offset:0 atIndex:1];
-        [enc setBytes:&hidden4 length:sizeof(hidden4) atIndex:2];
-        [enc setBytes:&N length:sizeof(N) atIndex:3];
-        [enc dispatchThreads:MTLSizeMake(hidden4, N, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-        [enc endEncoding];
-    }
-
-    // 9. o = f @ W2^T
-    [ctx->mm_w2 encodeToCommandBuffer:cb leftMatrix:ctx->m_big_hid rightMatrix:blk->mw2 resultMatrix:ctx->m_o];
-
-    // 10. x += o + b2 (+ optional out_norm)
-    {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if (ctx->has_out_norm && blk->out_norm) {
-            [enc setComputePipelineState:ctx->p_res_bias_norm];
-            [enc setBuffer:buf_x offset:0 atIndex:0];
-            [enc setBuffer:ctx->buf_o offset:0 atIndex:1];
-            [enc setBuffer:blk->b2 offset:0 atIndex:2];
-            [enc setBuffer:blk->out_norm offset:0 atIndex:3];
-            [enc setBytes:&dim4 length:sizeof(dim4) atIndex:4];
-            [enc setBytes:&scale length:sizeof(scale) atIndex:5];
+static void profile_layer0(
+    MetalRoformer *ctx, uint32_t frames, uint32_t time_window)
+{
+    uint32_t nb = ctx->nb, dim = ctx->dim, dim4 = dim >> 2, N = nb * frames;
+    uint32_t heads = ctx->heads, inner = heads * ctx->dim_head, wq = align32(3 * inner + heads);
+    uint32_t hidden4 = ctx->hidden >> 2, half_dh = ctx->dim_head / 2;
+    float scale = sqrtf((float)dim);
+    auto run_timed = [&](const char *label, void (^work)(id<MTLCommandBuffer>)) -> double {
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        work(cb);
+        [cb commit];
+        [cb waitUntilCompleted];
+        double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        fprintf(stderr, "  metal_prof %-24s %7.2f ms\n", label, ms);
+        return ms;
+    };
+    auto prof_block = [&](const char *tag, MetalBlock *blk, id<MTLBuffer> bx, uint32_t nseq, uint32_t seq_len, id<MTLBuffer> bcos, id<MTLBuffer> bsin, uint32_t win) {
+        double tot = 0;
+        fprintf(stderr, "metal_prof [%s nseq=%u seq_len=%u win=%u]:\n", tag, nseq, seq_len, win);
+        tot += run_timed("rms_norm", ^(id<MTLCommandBuffer> cb) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:ctx->p_rms_norm];
+            [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:ctx->buf_h offset:0 atIndex:1]; [enc setBuffer:blk->attn_norm offset:0 atIndex:2];
+            [enc setBytes:&dim4 length:4 atIndex:3]; [enc setBytes:&scale length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        } else {
-            [enc setComputePipelineState:ctx->p_res_bias];
-            [enc setBuffer:buf_x offset:0 atIndex:0];
-            [enc setBuffer:ctx->buf_o offset:0 atIndex:1];
-            [enc setBuffer:blk->b2 offset:0 atIndex:2];
-            [enc setBytes:&dim4 length:sizeof(dim4) atIndex:3];
-            [enc setBytes:&N length:sizeof(N) atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(dim4, N, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-        }
+            [enc endEncoding];
+        });
+        tot += run_timed("gemm_qkvg", ^(id<MTLCommandBuffer> cb) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            dispatch_gemm(ctx, enc, ctx->buf_h, blk->w_qkvg, ctx->buf_big, nil, N, wq, dim, 0);
+            [enc endEncoding];
+        });
+        tot += run_timed("rope", ^(id<MTLCommandBuffer> cb) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:ctx->p_rope];
+            [enc setBuffer:ctx->buf_big offset:0 atIndex:0]; [enc setBuffer:bcos offset:0 atIndex:1]; [enc setBuffer:bsin offset:0 atIndex:2];
+            [enc setBytes:&seq_len length:4 atIndex:3]; [enc setBytes:&wq length:4 atIndex:4]; [enc setBytes:&inner length:4 atIndex:5]; [enc setBytes:&half_dh length:4 atIndex:6];
+            [enc dispatchThreads:MTLSizeMake(heads * half_dh, seq_len, nseq) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+            [enc endEncoding];
+        });
+        tot += run_timed("flash_attn", ^(id<MTLCommandBuffer> cb) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:ctx->p_flash_attn];
+            [enc setBuffer:ctx->buf_big offset:0 atIndex:0]; [enc setBuffer:blk->b_gates offset:0 atIndex:1]; [enc setBuffer:ctx->buf_ao offset:0 atIndex:2];
+            [enc setBytes:&seq_len length:4 atIndex:3]; [enc setBytes:&wq length:4 atIndex:4]; [enc setBytes:&inner length:4 atIndex:5]; [enc setBytes:&win length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((seq_len + 31) / 32, heads, nseq) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding];
+        });
+        tot += run_timed("gemm_out", ^(id<MTLCommandBuffer> cb) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            dispatch_gemm(ctx, enc, ctx->buf_ao, blk->w_out, ctx->buf_o, nil, N, dim, inner, 0);
+            [enc endEncoding];
+        });
+        tot += run_timed("add_rms_norm", ^(id<MTLCommandBuffer> cb) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:ctx->p_add_rms_norm];
+            [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:ctx->buf_o offset:0 atIndex:1]; [enc setBuffer:ctx->buf_h offset:0 atIndex:2]; [enc setBuffer:blk->ff_norm offset:0 atIndex:3];
+            [enc setBytes:&dim4 length:4 atIndex:4]; [enc setBytes:&scale length:4 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc endEncoding];
+        });
+        tot += run_timed("gemm_w1+gelu", ^(id<MTLCommandBuffer> cb) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            dispatch_gemm(ctx, enc, ctx->buf_h, blk->w1, ctx->buf_big, blk->b1, N, ctx->hidden, dim, 1);
+            [enc endEncoding];
+        });
+        tot += run_timed("gemm_w2+res", ^(id<MTLCommandBuffer> cb) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            dispatch_gemm(ctx, enc, ctx->buf_big, blk->w2, bx, blk->b2, N, dim, ctx->hidden, 2);
+            [enc endEncoding];
+        });
+        fprintf(stderr, "  metal_prof %-24s %7.2f ms\n", "BLOCK TOTAL", tot);
+    };
+    prof_block("time", &ctx->time_blocks[0], ctx->buf_x, nb, frames, ctx->buf_cos_t, ctx->buf_sin_t, time_window);
+    run_timed("transpose b->f", ^(id<MTLCommandBuffer> cb) {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->p_transpose];
+        [enc setBuffer:ctx->buf_x offset:0 atIndex:0]; [enc setBuffer:ctx->buf_xt offset:0 atIndex:1];
+        [enc setBytes:&nb length:4 atIndex:2]; [enc setBytes:&frames length:4 atIndex:3]; [enc setBytes:&dim4 length:4 atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(dim4, frames, nb) threadsPerThreadgroup:MTLSizeMake(16, 8, 2)];
         [enc endEncoding];
-    }
+    });
+    prof_block("freq", &ctx->freq_blocks[0], ctx->buf_xt, frames, nb, ctx->buf_cos_f, ctx->buf_sin_f, 0);
 }
 
 extern "C" int metal_roformer_run_stack(
@@ -832,6 +1015,12 @@ extern "C" int metal_roformer_run_stack(
     @autoreleasepool {
         MetalRoformer *ctx = (MetalRoformer *)handle;
         ensure_scratch(ctx, frames, cos_t, sin_t, cos_f, sin_f);
+        static int do_prof = -1;
+        if (do_prof < 0) do_prof = (getenv("METAL_PROFILE") != NULL) ? 1 : 0;
+        if (do_prof == 1) {
+            do_prof = 2; // print once
+            profile_layer0(ctx, frames, time_window);
+        }
         uint32_t nb = ctx->nb;
         uint32_t dim = ctx->dim;
         uint32_t dim4 = dim >> 2;

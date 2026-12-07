@@ -629,29 +629,25 @@ mod avx2 {
     #[target_feature(enable = "avx2,fma")]
     #[inline]
     unsafe fn rcp_nr(x: __m256) -> __m256 {
-        unsafe {
-            let e = _mm256_rcp_ps(x);
-            // One Newton step: e * (2 - x * e) gives ~23-bit precision
-            let two = _mm256_set1_ps(2.0);
-            _mm256_mul_ps(e, _mm256_fnmadd_ps(x, e, two))
-        }
+        let e = _mm256_rcp_ps(x);
+        // One Newton step: e * (2 - x * e) gives ~23-bit precision
+        let two = _mm256_set1_ps(2.0);
+        _mm256_mul_ps(e, _mm256_fnmadd_ps(x, e, two))
     }
 
     #[target_feature(enable = "avx2,fma")]
     #[inline]
     unsafe fn exp2_clamped(y: __m256) -> __m256 {
-        unsafe {
-            let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(y);
-            let f = _mm256_sub_ps(y, n);
-            let f2 = _mm256_mul_ps(f, f);
-            let p01 = _mm256_fmadd_ps(_mm256_set1_ps(E2_C1), f, _mm256_set1_ps(E2_C0));
-            let p23 = _mm256_fmadd_ps(_mm256_set1_ps(E2_C3), f, _mm256_set1_ps(E2_C2));
-            let p45 = _mm256_fmadd_ps(_mm256_set1_ps(E2_C5), f, _mm256_set1_ps(E2_C4));
-            let p = _mm256_fmadd_ps(f2, _mm256_fmadd_ps(f2, p45, p23), p01);
-            let ni = _mm256_cvtps_epi32(n);
-            let exp_bits = _mm256_slli_epi32::<23>(_mm256_add_epi32(ni, _mm256_set1_epi32(127)));
-            _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits))
-        }
+        let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(y);
+        let f = _mm256_sub_ps(y, n);
+        let f2 = _mm256_mul_ps(f, f);
+        let p01 = _mm256_fmadd_ps(_mm256_set1_ps(E2_C1), f, _mm256_set1_ps(E2_C0));
+        let p23 = _mm256_fmadd_ps(_mm256_set1_ps(E2_C3), f, _mm256_set1_ps(E2_C2));
+        let p45 = _mm256_fmadd_ps(_mm256_set1_ps(E2_C5), f, _mm256_set1_ps(E2_C4));
+        let p = _mm256_fmadd_ps(f2, _mm256_fmadd_ps(f2, p45, p23), p01);
+        let ni = _mm256_cvtps_epi32(n);
+        let exp_bits = _mm256_slli_epi32::<23>(_mm256_add_epi32(ni, _mm256_set1_epi32(127)));
+        _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits))
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -1099,28 +1095,24 @@ mod avx512 {
     #[target_feature(enable = "avx512f,avx512vl,avx2,fma")]
     #[inline]
     unsafe fn rcp_nr(x: __m512) -> __m512 {
-        unsafe {
-            let e = _mm512_rcp14_ps(x);
-            let two = _mm512_set1_ps(2.0);
-            _mm512_mul_ps(e, _mm512_fnmadd_ps(x, e, two))
-        }
+        let e = _mm512_rcp14_ps(x);
+        let two = _mm512_set1_ps(2.0);
+        _mm512_mul_ps(e, _mm512_fnmadd_ps(x, e, two))
     }
 
     #[target_feature(enable = "avx512f,avx512vl,avx2,fma")]
     #[inline]
     unsafe fn exp2_clamped(y: __m512) -> __m512 {
-        unsafe {
-            let n = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(y);
-            let f = _mm512_sub_ps(y, n);
-            let f2 = _mm512_mul_ps(f, f);
-            let p01 = _mm512_fmadd_ps(_mm512_set1_ps(E2_C1), f, _mm512_set1_ps(E2_C0));
-            let p23 = _mm512_fmadd_ps(_mm512_set1_ps(E2_C3), f, _mm512_set1_ps(E2_C2));
-            let p45 = _mm512_fmadd_ps(_mm512_set1_ps(E2_C5), f, _mm512_set1_ps(E2_C4));
-            let p = _mm512_fmadd_ps(f2, _mm512_fmadd_ps(f2, p45, p23), p01);
-            let ni = _mm512_cvtps_epi32(n);
-            let exp_bits = _mm512_slli_epi32::<23>(_mm512_add_epi32(ni, _mm512_set1_epi32(127)));
-            _mm512_mul_ps(p, _mm512_castsi512_ps(exp_bits))
-        }
+        let n = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(y);
+        let f = _mm512_sub_ps(y, n);
+        let f2 = _mm512_mul_ps(f, f);
+        let p01 = _mm512_fmadd_ps(_mm512_set1_ps(E2_C1), f, _mm512_set1_ps(E2_C0));
+        let p23 = _mm512_fmadd_ps(_mm512_set1_ps(E2_C3), f, _mm512_set1_ps(E2_C2));
+        let p45 = _mm512_fmadd_ps(_mm512_set1_ps(E2_C5), f, _mm512_set1_ps(E2_C4));
+        let p = _mm512_fmadd_ps(f2, _mm512_fmadd_ps(f2, p45, p23), p01);
+        let ni = _mm512_cvtps_epi32(n);
+        let exp_bits = _mm512_slli_epi32::<23>(_mm512_add_epi32(ni, _mm512_set1_epi32(127)));
+        _mm512_mul_ps(p, _mm512_castsi512_ps(exp_bits))
     }
 
     #[target_feature(enable = "avx512f,avx512vl,avx2,fma")]
