@@ -444,18 +444,57 @@ impl Rope {
     }
 }
 
+/// Linear weight stored either in FP32 (for BLAS / exact parity) or per-row symmetric INT8 (`W8A8`).
+enum Weight {
+    F32(Vec<f32>),
+    Q8(crate::quant::QMatrix),
+}
+
+impl Weight {
+    fn from_f32(w: Vec<f32>, rows: usize, cols: usize, q8: bool) -> Self {
+        if q8 {
+            Weight::Q8(crate::quant::QMatrix::quantize(&w, rows, cols))
+        } else {
+            Weight::F32(w)
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Weight::F32(v) => v.len(),
+            Weight::Q8(q) => q.rows * q.cols,
+        }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn as_f32(&self) -> Option<&[f32]> {
+        match self {
+            Weight::F32(v) => Some(v),
+            Weight::Q8(_) => None,
+        }
+    }
+
+    #[inline]
+    fn matmul(&self, m: usize, n: usize, k: usize, a: &[f32], out: &mut [f32], qsc: &mut crate::quant::QScratch) {
+        match self {
+            Weight::F32(w) => sgemm_par(m, n, k, a, k, 1, w, 1, k, out, n, false, false),
+            Weight::Q8(q) => q.matmul_f32(&a[..m * k], m, &mut out[..m * n], qsc),
+        }
+    }
+}
+
 /// One `Transformer` of depth 1: Attention (RMSNorm, qkv, rotary, attention, gates, to_out),
 /// FeedForward (RMSNorm, Linear, GELU, Linear), each residual, then the output RMSNorm if any.
 struct Block {
     attn_norm: Vec<f32>,
     /// to_qkv (3 * inner rows: q, k, v, each (head, dim_head)) then to_gates (heads rows).
-    w_qkvg: Vec<f32>,
+    w_qkvg: Weight,
     b_gates: Vec<f32>,
-    w_out: Vec<f32>,
+    w_out: Weight,
     ff_norm: Vec<f32>,
-    w1: Vec<f32>,
+    w1: Weight,
     b1: Vec<f32>,
-    w2: Vec<f32>,
+    w2: Weight,
     b2: Vec<f32>,
     out_norm: Option<Vec<f32>>,
     freqs: Vec<f32>,
@@ -473,6 +512,7 @@ struct Scratch {
     inv: Vec<f32>,
     qkv_h: Vec<f32>,
     head_o: Vec<f32>,
+    qsc: crate::quant::QScratch,
 }
 
 fn grow(v: &mut Vec<f32>, n: usize) -> &mut [f32] {
@@ -514,20 +554,40 @@ fn attn_window() -> Option<usize> {
     (w > 0).then_some(w)
 }
 
+/// Optional W8A8 INT8 quantization for RoFormer linear weights (`--quant int8` or `MR_QUANT=int8`).
+static QUANT_INT8: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn set_quant_int8(on: bool) {
+    QUANT_INT8.store(if on { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn quant_int8() -> bool {
+    let v = QUANT_INT8.load(std::sync::atomic::Ordering::Relaxed);
+    if v == 2 {
+        let on = std::env::var("MR_QUANT").ok().map(|s| s.eq_ignore_ascii_case("int8") || s == "q8").unwrap_or(false);
+        QUANT_INT8.store(if on { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    } else {
+        v == 1
+    }
+}
+
 impl Block {
-    fn load(st: &mut SafeTensors, p: &str, heads: usize, norm_output: bool) -> Self {
+    fn load(st: &mut SafeTensors, p: &str, dim: usize, heads: usize, dim_head: usize, hidden: usize, norm_output: bool, q8: bool) -> Self {
         let mut t = |n: &str| st.take(&format!("{p}.{n}")).data;
+        let inner = heads * dim_head;
+        let wq = 3 * inner + heads;
         let mut w_qkvg = t("layers.0.0.to_qkv.weight");
         w_qkvg.extend_from_slice(&t("layers.0.0.to_gates.weight"));
         let b = Block {
             attn_norm: t("layers.0.0.norm.gamma"),
-            w_qkvg,
+            w_qkvg: Weight::from_f32(w_qkvg, wq, dim, q8),
             b_gates: t("layers.0.0.to_gates.bias"),
-            w_out: t("layers.0.0.to_out.0.weight"),
+            w_out: Weight::from_f32(t("layers.0.0.to_out.0.weight"), dim, inner, q8),
             ff_norm: t("layers.0.1.net.0.gamma"),
-            w1: t("layers.0.1.net.1.weight"),
+            w1: Weight::from_f32(t("layers.0.1.net.1.weight"), hidden, dim, q8),
             b1: t("layers.0.1.net.1.bias"),
-            w2: t("layers.0.1.net.4.weight"),
+            w2: Weight::from_f32(t("layers.0.1.net.4.weight"), dim, hidden, q8),
             b2: t("layers.0.1.net.4.bias"),
             out_norm: norm_output.then(|| t("norm.gamma")),
             freqs: t("layers.0.0.rotary_embed.freqs"),
@@ -552,7 +612,7 @@ impl Block {
         let big = grow(&mut sc.big, n * wq.max(hidden));
         {
             let _p = prof::gemm(prof::PROJ, n, wq, dim);
-            sgemm_par(n, wq, dim, h, dim, 1, &self.w_qkvg, 1, dim, big, wq, false, false);
+            self.w_qkvg.matmul(n, wq, dim, h, big, &mut sc.qsc);
         }
         let ao = grow(&mut sc.ao, n * inner);
         let rows = attn_rows();
@@ -623,7 +683,7 @@ impl Block {
         let o = grow(&mut sc.o, n * dim);
         {
             let _p = prof::gemm(prof::PROJ, n, dim, inner);
-            sgemm_par(n, dim, inner, ao, inner, 1, &self.w_out, 1, inner, o, dim, false, false);
+            self.w_out.matmul(n, dim, inner, ao, o, &mut sc.qsc);
         }
         {
             let _p = prof::scope(prof::COPY);
@@ -634,7 +694,7 @@ impl Block {
         let f = &mut big[..n * hidden];
         {
             let _p = prof::gemm(prof::FF, n, hidden, dim);
-            sgemm_par(n, hidden, dim, h, dim, 1, &self.w1, 1, dim, f, hidden, false, false);
+            self.w1.matmul(n, hidden, dim, h, f, &mut sc.qsc);
         }
         {
             let _p = prof::scope(prof::ACT);
@@ -642,7 +702,7 @@ impl Block {
         }
         {
             let _p = prof::gemm(prof::FF, n, dim, hidden);
-            sgemm_par(n, dim, hidden, f, hidden, 1, &self.w2, 1, hidden, o, dim, false, false);
+            self.w2.matmul(n, dim, hidden, f, o, &mut sc.qsc);
         }
         {
             let _p = prof::scope(prof::COPY);
@@ -679,7 +739,7 @@ struct BandIn {
 /// Mask estimator MLP for one band: dim -> hidden (-> hidden ...) -> 2 * dim_in, tanh between
 /// the layers, GLU after the last. (weight (out, in), bias) per layer.
 struct BandOut {
-    layers: Vec<(Vec<f32>, Vec<f32>)>,
+    layers: Vec<(Weight, Vec<f32>)>,
 }
 
 /// A RoFormer separator (Kim's Mel-Band RoFormer or a BS-RoFormer; see the module doc).
@@ -734,6 +794,7 @@ impl Roformer {
             }
             Ok(t.data)
         };
+        let q8 = quant_int8();
         let mut band_in = vec![];
         let mut band_out: Vec<Vec<BandOut>> = (0..cfg.num_stems).map(|_| vec![]).collect();
         let hid = cfg.mask_estimator_hidden;
@@ -753,7 +814,10 @@ impl Roformer {
                 let layers = (0..nl)
                     .map(|j| {
                         let (o, i) = (if j + 1 == nl { 2 * din } else { hid }, if j == 0 { dim } else { hid });
-                        Ok((need(format!("{p}.{}.weight", 2 * j), &[o, i])?, need(format!("{p}.{}.bias", 2 * j), &[o])?))
+                        let w = need(format!("{p}.{}.weight", 2 * j), &[o, i])?;
+                        let bias = need(format!("{p}.{}.bias", 2 * j), &[o])?;
+                        // Keep the final mask projection in FP32 for full phase/magnitude precision.
+                        Ok((Weight::from_f32(w, o, i, q8 && j + 1 < nl), bias))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 head.push(BandOut { layers });
@@ -761,8 +825,14 @@ impl Roformer {
         }
         let final_norm = if cfg.final_norm { Some(need("final_norm.gamma".into(), &[dim])?) } else { None };
         let no = cfg.transformer_norm_output;
+        let hidden = cfg.ff_mult * dim;
         let layers = (0..cfg.depth)
-            .map(|i| (Block::load(st, &format!("layers.{i}.0"), cfg.heads, no), Block::load(st, &format!("layers.{i}.1"), cfg.heads, no)))
+            .map(|i| {
+                (
+                    Block::load(st, &format!("layers.{i}.0"), dim, cfg.heads, cfg.dim_head, hidden, no, q8),
+                    Block::load(st, &format!("layers.{i}.1"), dim, cfg.heads, cfg.dim_head, hidden, no, q8),
+                )
+            })
             .collect::<Vec<_>>();
         let inner = cfg.heads * cfg.dim_head;
         for (t, f) in &layers {
@@ -774,8 +844,9 @@ impl Roformer {
         }
         let spec = Spec::new(cfg.stft_n_fft, cfg.stft_hop_length);
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        let metal = {
-            let hidden = cfg.ff_mult * dim;
+        let metal = if q8 {
+            None
+        } else {
             let m = crate::metal::MetalStack::new(
                 cfg.depth,
                 dim,
@@ -788,8 +859,34 @@ impl Roformer {
             );
             if let Some(ref m) = m {
                 for (i, (tb, fb)) in layers.iter().enumerate() {
-                    m.set_block(i, false, &tb.attn_norm, &tb.w_qkvg, &tb.b_gates, &tb.w_out, &tb.ff_norm, &tb.w1, &tb.b1, &tb.w2, &tb.b2, tb.out_norm.as_deref());
-                    m.set_block(i, true, &fb.attn_norm, &fb.w_qkvg, &fb.b_gates, &fb.w_out, &fb.ff_norm, &fb.w1, &fb.b1, &fb.w2, &fb.b2, fb.out_norm.as_deref());
+                    m.set_block(
+                        i,
+                        false,
+                        &tb.attn_norm,
+                        tb.w_qkvg.as_f32().unwrap(),
+                        &tb.b_gates,
+                        tb.w_out.as_f32().unwrap(),
+                        &tb.ff_norm,
+                        tb.w1.as_f32().unwrap(),
+                        &tb.b1,
+                        tb.w2.as_f32().unwrap(),
+                        &tb.b2,
+                        tb.out_norm.as_deref(),
+                    );
+                    m.set_block(
+                        i,
+                        true,
+                        &fb.attn_norm,
+                        fb.w_qkvg.as_f32().unwrap(),
+                        &fb.b_gates,
+                        fb.w_out.as_f32().unwrap(),
+                        &fb.ff_norm,
+                        fb.w1.as_f32().unwrap(),
+                        &fb.b1,
+                        fb.w2.as_f32().unwrap(),
+                        &fb.b2,
+                        fb.out_norm.as_deref(),
+                    );
                 }
             }
             m
@@ -962,8 +1059,9 @@ impl Roformer {
             if let Some(ref m) = self.metal {
                 prof::part(1);
                 let _p = prof::scope(prof::PROJ);
-                m.run_stack(&mut x, frames, &rope_t.cos, &rope_t.sin, &rope_f.cos, &rope_f.sin, attn_window().unwrap_or(0));
-                return (spec, x, frames);
+                if m.run_stack(&mut x, frames, &rope_t.cos, &rope_t.sin, &rope_f.cos, &rope_f.sin, attn_window().unwrap_or(0)) {
+                    return (spec, x, frames);
+                }
             }
         }
         for i in 0..self.layers.len() {
@@ -1002,8 +1100,8 @@ impl Roformer {
             x.par_chunks(frames * dim)
                 .zip(self.band_out[h].par_iter().zip(&self.band_in))
                 .map_init(
-                    || (Vec::new(), Vec::new()),
-                    |(h1, h2), (xb, (bo, bi))| {
+                    || (Vec::new(), Vec::new(), crate::quant::QScratch::default()),
+                    |(h1, h2, qsc), (xb, (bo, bi))| {
                         let hid = bo.layers[0].1.len();
                         let din = 4 * bi.nf;
                         let nl = bo.layers.len();
@@ -1014,7 +1112,7 @@ impl Roformer {
                         let (w, bias) = &bo.layers[0];
                         {
                             let _p = prof::gemm(prof::MASKMLP, frames, hid, dim);
-                            sgemm_par(frames, hid, dim, xb, dim, 1, w, 1, dim, a, hid, false, false);
+                            w.matmul(frames, hid, dim, xb, a, qsc);
                         }
                         {
                             let _p = prof::scope(prof::ACT);
@@ -1023,7 +1121,7 @@ impl Roformer {
                         for (w, bias) in &bo.layers[1..nl - 1] {
                             {
                                 let _p = prof::gemm(prof::MASKMLP, frames, hid, hid);
-                                sgemm_par(frames, hid, hid, a, hid, 1, w, 1, hid, b, hid, false, false);
+                                w.matmul(frames, hid, hid, a, b, qsc);
                             }
                             {
                                 let _p = prof::scope(prof::ACT);
@@ -1035,7 +1133,7 @@ impl Roformer {
                         let o = &mut b[..frames * 2 * din];
                         {
                             let _p = prof::gemm(prof::MASKMLP, frames, 2 * din, hid);
-                            sgemm_par(frames, 2 * din, hid, a, hid, 1, w3, 1, hid, o, 2 * din, false, false);
+                            w3.matmul(frames, 2 * din, hid, a, o, qsc);
                         }
                         let _p = prof::scope(prof::ACT);
                         let mut m = vec![0.0f32; frames * din];

@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -268,7 +269,8 @@ kernel void flash_attn_dh64_f16(
     threadgroup half V_tile[BC][64];
     threadgroup float S_tile[BR][BC];
     threadgroup half P_tile[BR][BC];
-    threadgroup float O_tile[BR][64]; // Also temporarily stores Q_tile as half via pointer cast? Keep clean separate Q or reuse!
+    threadgroup float O_tile[BR][64];
+    threadgroup uint sg_rescale[4];
     // Load Q into K_tile temporarily (before K loop!) to save 4 KB threadgroup memory!
     {
         uint load_row = tid >> 2;        // 0..31
@@ -359,7 +361,7 @@ kernel void flash_attn_dh64_f16(
         for (uint c = 0; c < 4; ++c) {
             simdgroup_store(s_mat[c], &S_tile[sg_row0][c * 8], BC);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // 2. Tile-level online softmax: 4 threads per row, each handles 8 of 32 columns!
         uint c0 = l4 * 8;
@@ -387,24 +389,30 @@ kernel void flash_attn_dh64_f16(
         l_i = l_i * alpha + loc_sum;
         m_i = m_new;
 
-        // Rescale O once per 32-key tile (skip on first tile where O == 0!)
+        // Rescale O once per 32-key tile, only if any row in the threadgroup updated its max!
+        // Uniform across all 4 simdgroups so threadgroup_barrier is always convergent.
         if (k0 > k_lo) {
-            for (uint d = 0; d < 8; ++d) {
-                simdgroup_store(o_mat[d], &O_tile[sg_row0][d * 8], 64);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            threadgroup float4 *orow = (threadgroup float4 *)(&O_tile[r_tg][0]);
-            uint d4 = l4 * 4;
-            orow[d4 + 0] *= alpha;
-            orow[d4 + 1] *= alpha;
-            orow[d4 + 2] *= alpha;
-            orow[d4 + 3] *= alpha;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint d = 0; d < 8; ++d) {
-                simdgroup_load(o_mat[d], &O_tile[sg_row0][d * 8], 64);
+            bool my_need = simd_any(alpha != 1.0f);
+            if (simd_lane == 0) sg_rescale[simd_id] = my_need ? 1u : 0u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if ((sg_rescale[0] | sg_rescale[1] | sg_rescale[2] | sg_rescale[3]) != 0u) {
+                for (uint d = 0; d < 8; ++d) {
+                    simdgroup_store(o_mat[d], &O_tile[sg_row0][d * 8], 64);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup float4 *orow = (threadgroup float4 *)(&O_tile[r_tg][0]);
+                uint d4 = l4 * 4;
+                orow[d4 + 0] *= alpha;
+                orow[d4 + 1] *= alpha;
+                orow[d4 + 2] *= alpha;
+                orow[d4 + 3] *= alpha;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint d = 0; d < 8; ++d) {
+                    simdgroup_load(o_mat[d], &O_tile[sg_row0][d * 8], 64);
+                }
             }
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // 3. O += P (8x32) @ V (32x64) using hardware 8x8 matrix multiply units!
         for (uint c = 0; c < 4; ++c) {
@@ -423,7 +431,7 @@ kernel void flash_attn_dh64_f16(
     for (uint d = 0; d < 8; ++d) {
         simdgroup_store(o_mat[d], &O_tile[sg_row0][d * 8], 64);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint q_pos = q_block + r_tg;
     if (q_pos < seq_len) {
@@ -541,6 +549,21 @@ static id<MTLBuffer> make_f16_buf(id<MTLDevice> dev, const float *data, size_t c
     return buf;
 }
 
+static id<MTLBuffer> make_f16_buf_padded(id<MTLDevice> dev, const float *data, size_t count, size_t padded_count) {
+    id<MTLBuffer> buf = [dev newBufferWithLength:padded_count * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+    __fp16 *dst = (__fp16 *)buf.contents;
+    for (size_t i = 0; i < count; ++i) {
+        dst[i] = (__fp16)data[i];
+    }
+    for (size_t i = count; i < padded_count; ++i) {
+        dst[i] = (__fp16)0.0f;
+    }
+    return buf;
+}
+
+static inline uint32_t align32(uint32_t x) {
+    return (x + 31u) & ~31u;
+}
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
     NSError *err = nil;
     id<MTLFunction> fn = [lib newFunctionWithName:name];
@@ -619,10 +642,11 @@ extern "C" void metal_roformer_set_block(
         uint32_t dim = ctx->dim;
         uint32_t inner = ctx->heads * ctx->dim_head;
         uint32_t wq = 3 * inner + ctx->heads;
+        uint32_t wq_pad = align32(wq);
         uint32_t hidden = ctx->hidden;
         id<MTLDevice> dev = ctx->device;
         b->attn_norm = make_f32_buf(dev, attn_norm, dim);
-        b->w_qkvg = make_f16_buf(dev, w_qkvg, (size_t)wq * dim);
+        b->w_qkvg = make_f16_buf_padded(dev, w_qkvg, (size_t)wq * dim, (size_t)wq_pad * dim);
         b->b_gates = make_f32_buf(dev, b_gates, ctx->heads);
         b->w_out = make_f16_buf(dev, w_out, (size_t)dim * inner);
         b->ff_norm = make_f32_buf(dev, ff_norm, dim);
@@ -633,7 +657,7 @@ extern "C" void metal_roformer_set_block(
         if (out_norm) {
             b->out_norm = make_f32_buf(dev, out_norm, dim);
         }
-        b->mw_qkvg = [[MPSMatrix alloc] initWithBuffer:b->w_qkvg descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:wq columns:dim rowBytes:dim * 2 dataType:MPSDataTypeFloat16]];
+        b->mw_qkvg = [[MPSMatrix alloc] initWithBuffer:b->w_qkvg descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:wq_pad columns:dim rowBytes:dim * 2 dataType:MPSDataTypeFloat16]];
         b->mw_out  = [[MPSMatrix alloc] initWithBuffer:b->w_out descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:dim columns:inner rowBytes:inner * 2 dataType:MPSDataTypeFloat16]];
         b->mw1     = [[MPSMatrix alloc] initWithBuffer:b->w1 descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:hidden columns:dim rowBytes:dim * 2 dataType:MPSDataTypeFloat16]];
         b->mw2     = [[MPSMatrix alloc] initWithBuffer:b->w2 descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:dim columns:hidden rowBytes:hidden * 2 dataType:MPSDataTypeFloat16]];
@@ -651,7 +675,7 @@ static void ensure_scratch(
     uint32_t N = ctx->nb * frames;
     uint32_t dim = ctx->dim;
     uint32_t inner = ctx->heads * ctx->dim_head;
-    uint32_t wq = 3 * inner + ctx->heads;
+    uint32_t wq = align32(3 * inner + ctx->heads);
     uint32_t big_cols = wq > ctx->hidden ? wq : ctx->hidden;
     id<MTLDevice> dev = ctx->device;
 
@@ -690,7 +714,7 @@ static void encode_block(
     uint32_t dim4 = dim >> 2;
     uint32_t heads = ctx->heads;
     uint32_t inner = heads * ctx->dim_head;
-    uint32_t wq = 3 * inner + heads;
+    uint32_t wq = align32(3 * inner + heads);
     uint32_t hidden4 = ctx->hidden >> 2;
     uint32_t half_dh = ctx->dim_head / 2;
     float scale = sqrtf((float)dim);
@@ -724,6 +748,7 @@ static void encode_block(
         [enc setBytes:&half_dh length:sizeof(half_dh) atIndex:6];
         uint32_t pairs = heads * half_dh;
         [enc dispatchThreads:MTLSizeMake(pairs, seq_len, nseq) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         [enc setComputePipelineState:ctx->p_flash_attn];
         [enc setBuffer:ctx->buf_big offset:0 atIndex:0];
@@ -798,7 +823,7 @@ static void encode_block(
     }
 }
 
-extern "C" void metal_roformer_run_stack(
+extern "C" int metal_roformer_run_stack(
     void *handle, float *x_io, uint32_t frames,
     const float *cos_t, const float *sin_t,
     const float *cos_f, const float *sin_f,
@@ -815,18 +840,22 @@ extern "C" void metal_roformer_run_stack(
 
         memcpy(ctx->buf_io_f32.contents, x_io, (size_t)N * dim * sizeof(float));
 
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-        {
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:ctx->p_f32_to_f16];
-            [enc setBuffer:ctx->buf_io_f32 offset:0 atIndex:0];
-            [enc setBuffer:ctx->buf_x offset:0 atIndex:1];
-            [enc setBytes:&total4 length:sizeof(total4) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(total4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc endEncoding];
-        }
+        // Submit one command buffer per layer onto the serial command queue so each buffer
+        // executes in ~0.3-0.6s (preventing macOS GPU hang watchdog timeouts on long runs)
+        // while keeping the GPU pipeline saturated with zero bubbles between layers.
+        NSMutableArray<id<MTLCommandBuffer>> *cbs = [NSMutableArray arrayWithCapacity:ctx->depth + 1];
 
         for (uint32_t i = 0; i < ctx->depth; ++i) {
+            id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+            if (i == 0) {
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:ctx->p_f32_to_f16];
+                [enc setBuffer:ctx->buf_io_f32 offset:0 atIndex:0];
+                [enc setBuffer:ctx->buf_x offset:0 atIndex:1];
+                [enc setBytes:&total4 length:sizeof(total4) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(total4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+            }
             encode_block(ctx, cb, &ctx->time_blocks[i], ctx->buf_x, nb, frames, ctx->buf_cos_t, ctx->buf_sin_t, time_window);
             {
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -851,40 +880,58 @@ extern "C" void metal_roformer_run_stack(
                 [enc dispatchThreads:MTLSizeMake(dim4, nb, frames) threadsPerThreadgroup:MTLSizeMake(16, 8, 2)];
                 [enc endEncoding];
             }
+            if (i + 1 == ctx->depth) {
+                if (ctx->has_final_norm && ctx->final_norm) {
+                    float scale = sqrtf((float)dim);
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:ctx->p_rms_norm];
+                    [enc setBuffer:ctx->buf_x offset:0 atIndex:0];
+                    [enc setBuffer:ctx->buf_h offset:0 atIndex:1];
+                    [enc setBuffer:ctx->final_norm offset:0 atIndex:2];
+                    [enc setBytes:&dim4 length:sizeof(dim4) atIndex:3];
+                    [enc setBytes:&scale length:sizeof(scale) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:ctx->p_f16_to_f32];
+                    [enc setBuffer:ctx->buf_h offset:0 atIndex:0];
+                    [enc setBuffer:ctx->buf_io_f32 offset:0 atIndex:1];
+                    [enc setBytes:&total4 length:sizeof(total4) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(total4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                } else {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:ctx->p_f16_to_f32];
+                    [enc setBuffer:ctx->buf_x offset:0 atIndex:0];
+                    [enc setBuffer:ctx->buf_io_f32 offset:0 atIndex:1];
+                    [enc setBytes:&total4 length:sizeof(total4) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(total4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                }
+            }
+            [cb commit];
+            [cbs addObject:cb];
         }
 
-        if (ctx->has_final_norm && ctx->final_norm) {
-            float scale = sqrtf((float)dim);
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:ctx->p_rms_norm];
-            [enc setBuffer:ctx->buf_x offset:0 atIndex:0];
-            [enc setBuffer:ctx->buf_h offset:0 atIndex:1];
-            [enc setBuffer:ctx->final_norm offset:0 atIndex:2];
-            [enc setBytes:&dim4 length:sizeof(dim4) atIndex:3];
-            [enc setBytes:&scale length:sizeof(scale) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            [enc setComputePipelineState:ctx->p_f16_to_f32];
-            [enc setBuffer:ctx->buf_h offset:0 atIndex:0];
-            [enc setBuffer:ctx->buf_io_f32 offset:0 atIndex:1];
-            [enc setBytes:&total4 length:sizeof(total4) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(total4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc endEncoding];
-        } else {
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:ctx->p_f16_to_f32];
-            [enc setBuffer:ctx->buf_x offset:0 atIndex:0];
-            [enc setBuffer:ctx->buf_io_f32 offset:0 atIndex:1];
-            [enc setBytes:&total4 length:sizeof(total4) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(total4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc endEncoding];
+        id<MTLCommandBuffer> last = cbs.lastObject;
+        [last waitUntilCompleted];
+        for (id<MTLCommandBuffer> cb in cbs) {
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "metal: command buffer failed (status %lu): %s\n",
+                        (unsigned long)cb.status,
+                        cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+                return -1;
+            }
         }
-
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status == MTLCommandBufferStatusError) {
-            fprintf(stderr, "metal: command buffer error: %s\n", cb.error.localizedDescription.UTF8String);
+        const float *outp = (const float *)ctx->buf_io_f32.contents;
+        size_t total_elems = (size_t)N * dim;
+        for (size_t k = 0; k < total_elems; ++k) {
+            if (!isfinite(outp[k])) {
+                fprintf(stderr, "metal: non-finite output detected at elem %zu, falling back to CPU\n", k);
+                return -1;
+            }
         }
-        memcpy(x_io, ctx->buf_io_f32.contents, (size_t)N * dim * sizeof(float));
+        memcpy(x_io, outp, total_elems * sizeof(float));
+        return 0;
     }
 }
 

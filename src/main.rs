@@ -72,6 +72,7 @@ struct Args {
     mega_overlap_ratio: Option<f32>,
     mega_chunk_size: Option<usize>,
     attn_window: Option<usize>,
+    quant_int8: bool,
     verbose: bool,
     progress: bool,
     tracks: Vec<PathBuf>,
@@ -96,6 +97,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         mega_overlap_ratio: None,
         mega_chunk_size: None,
         attn_window: None,
+        quant_int8: false,
         verbose: false,
         progress: true,
         tracks: vec![],
@@ -117,6 +119,14 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--mega-overlap-ratio" => a.mega_overlap_ratio = Some(num(val(&mut it, &arg)?, &arg)? as f32),
             "--mega-chunk-size" => a.mega_chunk_size = Some(num(val(&mut it, &arg)?, &arg)? as usize),
             "--attn-window" => a.attn_window = Some(num(val(&mut it, &arg)?, &arg)? as usize),
+            "--quant" => {
+                let q = val(&mut it, &arg)?;
+                match q.as_str() {
+                    "int8" | "q8" => a.quant_int8 = true,
+                    "f32" | "fp32" | "none" => a.quant_int8 = false,
+                    _ => return Err(format!("--quant: {q} (int8 or f32)")),
+                }
+            }
             "--threads" | "-j" => a.threads = Some(num(val(&mut it, &arg)?, &arg)? as usize),
             "--float32" => a.format = Format::WavF32,
             "--flac" => a.format = Format::Flac16,
@@ -227,6 +237,9 @@ fn run(a: Args) -> Result<(), String> {
     }
     if let Some(w) = a.attn_window {
         htdemucs::roformer::set_attn_window(Some(w));
+    }
+    if a.quant_int8 {
+        htdemucs::roformer::set_quant_int8(true);
     }
     if a.name == "melroformer" || a.name == "megaguitar" || a.name == "mega" || a.name == "mega5" {
         return run_roformer(a);

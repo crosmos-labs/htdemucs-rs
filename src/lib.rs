@@ -11,6 +11,7 @@ pub mod metal;
 pub mod model;
 pub mod ops;
 pub mod pyrandom;
+pub mod quant;
 pub mod roformer;
 pub mod simd;
 pub mod stft;

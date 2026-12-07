@@ -45,7 +45,7 @@ mod imp {
             cos_f: *const f32,
             sin_f: *const f32,
             time_window: u32,
-        );
+        ) -> i32;
 
         fn metal_roformer_destroy(handle: *mut c_void);
     }
@@ -123,7 +123,7 @@ mod imp {
             }
         }
 
-        pub fn run_stack(&self, x: &mut [f32], frames: usize, cos_t: &[f32], sin_t: &[f32], cos_f: &[f32], sin_f: &[f32], time_window: usize) {
+        pub fn run_stack(&self, x: &mut [f32], frames: usize, cos_t: &[f32], sin_t: &[f32], cos_f: &[f32], sin_f: &[f32], time_window: usize) -> bool {
             let h = *self.handle.lock().unwrap();
             unsafe {
                 metal_roformer_run_stack(
@@ -135,7 +135,7 @@ mod imp {
                     cos_f.as_ptr(),
                     sin_f.as_ptr(),
                     time_window as u32,
-                );
+                ) == 0
             }
         }
     }
