@@ -494,6 +494,26 @@ fn attn_rows() -> usize {
     knob("MR_ATTN_ROWS", &C, 256)
 }
 
+/// Optional half-window (in frames) for local/banded time attention; 0 = full attention.
+/// Set via `set_attn_window` (CLI `--attn-window`) or `MR_ATTN_WINDOW`.
+static ATTN_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+pub fn set_attn_window(w: Option<usize>) {
+    ATTN_WINDOW.store(w.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn attn_window() -> Option<usize> {
+    let v = ATTN_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
+    let w = if v == usize::MAX {
+        let env = std::env::var("MR_ATTN_WINDOW").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        ATTN_WINDOW.store(env, std::sync::atomic::Ordering::Relaxed);
+        env
+    } else {
+        v
+    };
+    (w > 0).then_some(w)
+}
+
 impl Block {
     fn load(st: &mut SafeTensors, p: &str, heads: usize, norm_output: bool) -> Self {
         let mut t = |n: &str| st.take(&format!("{p}.{n}")).data;
@@ -517,7 +537,8 @@ impl Block {
     }
 
     /// x: `nseq` sequences of `len` tokens, (nseq * len, dim) row-major, transformed in place.
-    fn forward(&self, x: &mut [f32], len: usize, rope: &Rope, heads: usize, dim_head: usize, sc: &mut Scratch) {
+    /// `window`: optional half-window for local/banded attention (time transformer only).
+    fn forward(&self, x: &mut [f32], len: usize, rope: &Rope, heads: usize, dim_head: usize, window: Option<usize>, sc: &mut Scratch) {
         let dim = self.attn_norm.len();
         let n = x.len() / dim;
         let inner = heads * dim_head;
@@ -565,21 +586,26 @@ impl Block {
                 let bg = self.b_gates[hd];
                 for r0 in (0..len).step_by(rows) {
                     let m = rows.min(len - r0);
-                    let t = &mut tile[..m * len];
+                    let (k_lo, k_hi) = match window {
+                        Some(w) => (r0.saturating_sub(w), (r0 + m + w).min(len)),
+                        None => (0, len),
+                    };
+                    let k_len = k_hi - k_lo;
+                    let t = &mut tile[..m * k_len];
                     {
-                        let _p = prof::gemm(prof::QK, m, len, dim_head);
-                        sgemm_par(m, len, dim_head, &qh[r0 * dim_head..], dim_head, 1, kh, 1, dim_head, t, len, false, false);
+                        let _p = prof::gemm(prof::QK, m, k_len, dim_head);
+                        sgemm_par(m, k_len, dim_head, &qh[r0 * dim_head..], dim_head, 1, &kh[k_lo * dim_head..], 1, dim_head, t, k_len, false, false);
                     }
                     let inv = &mut sc.inv;
                     {
                         let _p = prof::scope(prof::SOFTMAX);
                         inv.clear();
-                        inv.extend(t.chunks_exact_mut(len).map(|row| softmax_unnorm(row, sm)));
+                        inv.extend(t.chunks_exact_mut(k_len).map(|row| softmax_unnorm(row, sm)));
                     }
                     let ob = &mut head_o[..m * dim_head];
                     {
-                        let _p = prof::gemm(prof::AV, m, dim_head, len);
-                        sgemm_par(m, dim_head, len, t, len, 1, vh, dim_head, 1, ob, dim_head, false, false);
+                        let _p = prof::gemm(prof::AV, m, dim_head, k_len);
+                        sgemm_par(m, dim_head, k_len, t, k_len, 1, &vh[k_lo * dim_head..], dim_head, 1, ob, dim_head, false, false);
                     }
                     // Fused softmax normalisation + per-head sigmoid gate + write to `ao`.
                     {
@@ -751,8 +777,9 @@ impl Roformer {
     /// Layer i's time transformer on x (band, frame, dim): one task per band.
     fn time_layer(&self, i: usize, x: &mut [f32], frames: usize, rope: &Rope) {
         let (dim, heads, dh) = (self.cfg.dim, self.cfg.heads, self.cfg.dim_head);
+        let win = attn_window();
         prof::part(1);
-        x.par_chunks_mut(frames * dim).for_each_init(Scratch::default, |sc, xb| self.layers[i].0.forward(xb, frames, rope, heads, dh, sc));
+        x.par_chunks_mut(frames * dim).for_each_init(Scratch::default, |sc, xb| self.layers[i].0.forward(xb, frames, rope, heads, dh, win, sc));
     }
 
     /// Layer i's frequency transformer on x (band, frame, dim): tasks of `freq_group()` frames, each
@@ -779,7 +806,7 @@ impl Roformer {
                     }
                 }
             }
-            fb.forward(l, nb, rope, heads, dh, sc);
+            fb.forward(l, nb, rope, heads, dh, None, sc);
             let _p = prof::scope(prof::COPY);
             for t in 0..gt {
                 for b in 0..nb {
@@ -1068,6 +1095,21 @@ impl Chunking {
         }
         let step = c / num_overlap;
         Ok(Chunking { chunk: c, step, fade: c / 10, border: c - step, msst: cfg.demix == "msst" })
+    }
+
+    /// Fractional overlap in [0.0, 0.9] (e.g. 0.25 = 25% overlap, step = 0.75 * chunk),
+    /// crossfading smoothly across the entire overlap region instead of forcing 50% overlap.
+    pub fn with_overlap_ratio(cfg: &Config, c: usize, overlap_ratio: f32) -> Result<Self, String> {
+        if c <= cfg.stft_n_fft / 2 || c < 10 {
+            return Err(format!("chunk size must be above {} samples", (cfg.stft_n_fft / 2).max(9)));
+        }
+        if !(0.0..=0.9).contains(&overlap_ratio) || !overlap_ratio.is_finite() {
+            return Err("overlap ratio must be in [0.0, 0.9]".into());
+        }
+        let step = (((1.0 - overlap_ratio as f64) * c as f64).round() as usize).clamp(1, c);
+        let overlap_len = c - step;
+        let fade = if overlap_len > 0 { overlap_len.min(c / 2) } else { c / 10 };
+        Ok(Chunking { chunk: c, step, fade, border: overlap_len, msst: cfg.demix == "msst" })
     }
 
     fn padded(&self, len: usize) -> bool {
