@@ -101,6 +101,35 @@ fn decode(raw: &[u8], width: usize) -> Vec<f32> {
 }
 
 impl SafeTensors {
+    /// Streams a safetensors file tensor by tensor into `f(name, shape, data)`, keeping only one
+    /// tensor's raw bytes and decoded floats live at a time.
+    pub fn visit<F>(path: impl AsRef<Path>, mut f: F) -> Result<(), String>
+    where
+        F: FnMut(String, Vec<usize>, Vec<f32>) -> Result<(), String>,
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = path.as_ref();
+        let ctx = |e: String| format!("{}: {e}", path.display());
+        let mut file = std::fs::File::open(path).map_err(|e| ctx(e.to_string()))?;
+        let size = file.metadata().map_err(|e| ctx(e.to_string()))?.len() as usize;
+        let mut h8 = [0u8; 8];
+        file.read_exact(&mut h8).map_err(|_| ctx("truncated: no header length".into()))?;
+        let n = u64::from_le_bytes(h8);
+        let end = usize::try_from(n).ok().and_then(|n| n.checked_add(8)).filter(|&e| e <= size).ok_or_else(|| ctx("truncated: header runs past the end".into()))?;
+        let mut header = vec![0u8; end - 8];
+        file.read_exact(&mut header).map_err(|e| ctx(e.to_string()))?;
+        let (entries, _) = parse_header(&header, size - end).map_err(ctx)?;
+        let mut raw = vec![];
+        for e in entries {
+            raw.resize(e.b - e.a, 0);
+            file.seek(SeekFrom::Start((end + e.a) as u64)).map_err(|e| ctx(e.to_string()))?;
+            file.read_exact(&mut raw).map_err(|e| ctx(e.to_string()))?;
+            let data = decode(&raw, e.width);
+            f(e.name, e.shape, data)?;
+        }
+        Ok(())
+    }
+
     /// Reads a safetensors file tensor by tensor (peak memory: the tensors plus one tensor's
     /// raw bytes, not a copy of the whole file).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {

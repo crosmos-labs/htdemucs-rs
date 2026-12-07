@@ -572,28 +572,111 @@ fn quant_int8() -> bool {
     }
 }
 
+struct RawStore {
+    f32: std::collections::HashMap<String, (Vec<usize>, Vec<f32>)>,
+    q8: std::collections::HashMap<String, crate::quant::QMatrix>,
+}
+
+impl RawStore {
+    fn from_safetensors(st: &mut SafeTensors) -> Self {
+        let f32 = st.tensors.drain().map(|(k, t)| (k, (t.shape, t.data))).collect();
+        RawStore { f32, q8: std::collections::HashMap::new() }
+    }
+
+    fn load_stream(path: &Path, cfg: &Config, q8: bool) -> Result<Self, String> {
+        let mut store = RawStore {
+            f32: std::collections::HashMap::new(),
+            q8: std::collections::HashMap::new(),
+        };
+        let last_mask_idx = 2 * (cfg.mask_estimator_linears - 1);
+        SafeTensors::visit(path, |name, shape, data| {
+            let should_q8 = q8
+                && shape.len() == 2
+                && (name.ends_with(".to_qkv.weight")
+                    || name.ends_with(".to_gates.weight")
+                    || name.ends_with(".to_out.0.weight")
+                    || name.ends_with(".net.1.weight")
+                    || name.ends_with(".net.4.weight")
+                    || (name.starts_with("mask_estimators.")
+                        && name.ends_with(".weight")
+                        && name
+                            .rsplit('.')
+                            .nth(1)
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .is_some_and(|idx| idx < last_mask_idx)));
+            if should_q8 {
+                let qm = crate::quant::QMatrix::quantize(&data, shape[0], shape[1]);
+                store.q8.insert(name, qm);
+            } else {
+                store.f32.insert(name, (shape, data));
+            }
+            Ok(())
+        })?;
+        Ok(store)
+    }
+
+    fn take_f32(&mut self, name: &str, expected: &[usize]) -> Result<Vec<f32>, String> {
+        let (shape, data) = self.f32.remove(name).ok_or_else(|| format!("missing weight {name}"))?;
+        if shape != expected {
+            return Err(format!("{name}: shape {shape:?}, expected {expected:?}"));
+        }
+        Ok(data)
+    }
+
+    fn take_weight(&mut self, name: &str, rows: usize, cols: usize, q8: bool) -> Result<Weight, String> {
+        if q8 {
+            if let Some(qm) = self.q8.remove(name) {
+                if qm.rows != rows || qm.cols != cols {
+                    return Err(format!("{name}: shape [{}, {}], expected [{rows}, {cols}]", qm.rows, qm.cols));
+                }
+                return Ok(Weight::Q8(qm));
+            }
+        }
+        let data = self.take_f32(name, &[rows, cols])?;
+        Ok(Weight::from_f32(data, rows, cols, q8))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.f32.is_empty() && self.q8.is_empty()
+    }
+
+    fn leftover_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.f32.keys().chain(self.q8.keys()).cloned().collect();
+        keys.sort();
+        keys
+    }
+}
+
 impl Block {
-    fn load(st: &mut SafeTensors, p: &str, dim: usize, heads: usize, dim_head: usize, hidden: usize, norm_output: bool, q8: bool) -> Self {
-        let mut t = |n: &str| st.take(&format!("{p}.{n}")).data;
+    fn load(st: &mut RawStore, p: &str, dim: usize, heads: usize, dim_head: usize, hidden: usize, norm_output: bool, q8: bool) -> Result<Self, String> {
         let inner = heads * dim_head;
-        let wq = 3 * inner + heads;
-        let mut w_qkvg = t("layers.0.0.to_qkv.weight");
-        w_qkvg.extend_from_slice(&t("layers.0.0.to_gates.weight"));
+        let w_qkvg = if q8 {
+            let w_qkv = st.take_weight(&format!("{p}.layers.0.0.to_qkv.weight"), 3 * inner, dim, true)?;
+            let w_g = st.take_weight(&format!("{p}.layers.0.0.to_gates.weight"), heads, dim, true)?;
+            match (w_qkv, w_g) {
+                (Weight::Q8(a), Weight::Q8(b)) => Weight::Q8(a.concat_rows(b)),
+                _ => unreachable!(),
+            }
+        } else {
+            let mut w = st.take_f32(&format!("{p}.layers.0.0.to_qkv.weight"), &[3 * inner, dim])?;
+            w.extend_from_slice(&st.take_f32(&format!("{p}.layers.0.0.to_gates.weight"), &[heads, dim])?);
+            Weight::F32(w)
+        };
         let b = Block {
-            attn_norm: t("layers.0.0.norm.gamma"),
-            w_qkvg: Weight::from_f32(w_qkvg, wq, dim, q8),
-            b_gates: t("layers.0.0.to_gates.bias"),
-            w_out: Weight::from_f32(t("layers.0.0.to_out.0.weight"), dim, inner, q8),
-            ff_norm: t("layers.0.1.net.0.gamma"),
-            w1: Weight::from_f32(t("layers.0.1.net.1.weight"), hidden, dim, q8),
-            b1: t("layers.0.1.net.1.bias"),
-            w2: Weight::from_f32(t("layers.0.1.net.4.weight"), dim, hidden, q8),
-            b2: t("layers.0.1.net.4.bias"),
-            out_norm: norm_output.then(|| t("norm.gamma")),
-            freqs: t("layers.0.0.rotary_embed.freqs"),
+            attn_norm: st.take_f32(&format!("{p}.layers.0.0.norm.gamma"), &[dim])?,
+            w_qkvg,
+            b_gates: st.take_f32(&format!("{p}.layers.0.0.to_gates.bias"), &[heads])?,
+            w_out: st.take_weight(&format!("{p}.layers.0.0.to_out.0.weight"), dim, inner, q8)?,
+            ff_norm: st.take_f32(&format!("{p}.layers.0.1.net.0.gamma"), &[dim])?,
+            w1: st.take_weight(&format!("{p}.layers.0.1.net.1.weight"), hidden, dim, q8)?,
+            b1: st.take_f32(&format!("{p}.layers.0.1.net.1.bias"), &[hidden])?,
+            w2: st.take_weight(&format!("{p}.layers.0.1.net.4.weight"), dim, hidden, q8)?,
+            b2: st.take_f32(&format!("{p}.layers.0.1.net.4.bias"), &[dim])?,
+            out_norm: if norm_output { Some(st.take_f32(&format!("{p}.norm.gamma"), &[dim])?) } else { None },
+            freqs: st.take_f32(&format!("{p}.layers.0.0.rotary_embed.freqs"), &[dim_head / 2])?,
         };
         assert_eq!(b.b_gates.len(), heads);
-        b
+        Ok(b)
     }
 
     /// x: `nseq` sequences of `len` tokens, (nseq * len, dim) row-major, transformed in place.
@@ -775,26 +858,25 @@ impl Roformer {
         let model = name.split('-').next().unwrap_or(name).to_string();
         let name = std::env::var(format!("{}_WEIGHTS", model.to_uppercase())).unwrap_or_else(|_| name.to_string());
         let cfg = Config::load(dir.join(format!("{model}.json")))?;
-        let mut st = SafeTensors::load(dir.join(format!("{name}.safetensors")))?;
-        let m = Self::from_weights(cfg, &mut st)?;
-        if !st.tensors.is_empty() {
-            let mut left: Vec<_> = st.tensors.keys().cloned().collect();
-            left.sort();
-            return Err(format!("unused weights: {left:?}"));
+        let q8 = quant_int8();
+        let path = dir.join(format!("{name}.safetensors"));
+        let mut store = RawStore::load_stream(&path, &cfg, q8)?;
+        let m = Self::from_store(cfg, &mut store, q8)?;
+        if !store.is_empty() {
+            return Err(format!("unused weights: {:?}", store.leftover_keys()));
         }
         Ok(m)
     }
 
+    #[allow(dead_code)]
     fn from_weights(cfg: Config, st: &mut SafeTensors) -> Result<Self, String> {
-        let dim = cfg.dim;
-        let mut need = |name: String, shape: &[usize]| -> Result<Vec<f32>, String> {
-            let t = st.tensors.remove(&name).ok_or_else(|| format!("missing weight {name}"))?;
-            if t.shape != shape {
-                return Err(format!("{name}: shape {:?}, expected {shape:?}", t.shape));
-            }
-            Ok(t.data)
-        };
         let q8 = quant_int8();
+        let mut store = RawStore::from_safetensors(st);
+        Self::from_store(cfg, &mut store, q8)
+    }
+
+    fn from_store(cfg: Config, st: &mut RawStore, q8: bool) -> Result<Self, String> {
+        let dim = cfg.dim;
         let mut band_in = vec![];
         let mut band_out: Vec<Vec<BandOut>> = (0..cfg.num_stems).map(|_| vec![]).collect();
         let hid = cfg.mask_estimator_hidden;
@@ -804,9 +886,9 @@ impl Roformer {
             band_in.push(BandIn {
                 f0: bins[0],
                 nf: bins.len(),
-                gamma: need(format!("{p}.0.gamma"), &[din])?,
-                w: need(format!("{p}.1.weight"), &[dim, din])?,
-                b: need(format!("{p}.1.bias"), &[dim])?,
+                gamma: st.take_f32(&format!("{p}.0.gamma"), &[din])?,
+                w: st.take_f32(&format!("{p}.1.weight"), &[dim, din])?,
+                b: st.take_f32(&format!("{p}.1.bias"), &[dim])?,
             });
             for (h, head) in band_out.iter_mut().enumerate() {
                 let p = format!("mask_estimators.{h}.to_freqs.{b}.0");
@@ -814,26 +896,26 @@ impl Roformer {
                 let layers = (0..nl)
                     .map(|j| {
                         let (o, i) = (if j + 1 == nl { 2 * din } else { hid }, if j == 0 { dim } else { hid });
-                        let w = need(format!("{p}.{}.weight", 2 * j), &[o, i])?;
-                        let bias = need(format!("{p}.{}.bias", 2 * j), &[o])?;
                         // Keep the final mask projection in FP32 for full phase/magnitude precision.
-                        Ok((Weight::from_f32(w, o, i, q8 && j + 1 < nl), bias))
+                        let w = st.take_weight(&format!("{p}.{}.weight", 2 * j), o, i, q8 && j + 1 < nl)?;
+                        let bias = st.take_f32(&format!("{p}.{}.bias", 2 * j), &[o])?;
+                        Ok((w, bias))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 head.push(BandOut { layers });
             }
         }
-        let final_norm = if cfg.final_norm { Some(need("final_norm.gamma".into(), &[dim])?) } else { None };
+        let final_norm = if cfg.final_norm { Some(st.take_f32("final_norm.gamma", &[dim])?) } else { None };
         let no = cfg.transformer_norm_output;
         let hidden = cfg.ff_mult * dim;
         let layers = (0..cfg.depth)
             .map(|i| {
-                (
-                    Block::load(st, &format!("layers.{i}.0"), dim, cfg.heads, cfg.dim_head, hidden, no, q8),
-                    Block::load(st, &format!("layers.{i}.1"), dim, cfg.heads, cfg.dim_head, hidden, no, q8),
-                )
+                Ok((
+                    Block::load(st, &format!("layers.{i}.0"), dim, cfg.heads, cfg.dim_head, hidden, no, q8)?,
+                    Block::load(st, &format!("layers.{i}.1"), dim, cfg.heads, cfg.dim_head, hidden, no, q8)?,
+                ))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, String>>()?;
         let inner = cfg.heads * cfg.dim_head;
         for (t, f) in &layers {
             for b in [t, f] {

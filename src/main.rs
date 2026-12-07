@@ -41,6 +41,12 @@ options (demucs' names and defaults where they exist):
                          882000 = 20 s; 441000 = 10 s: -0.03 dB guitar for 32% less CPU)
   --mega-num-overlap N   kimmega (and mega / megaguitar): Mega's chunk overlap (default 2; 1 with
                          10 s chunks: -0.12 dB for 69% less CPU)
+  --overlap-ratio F      fractional chunk overlap in [0.0, 0.9] (e.g. 0.125 = 12.5% overlap)
+  --mega-overlap-ratio F kimmega / mega / mega5 / megaguitar: Mega's fractional chunk overlap
+  --attn-window W        optional half-window (STFT frames) for banded time attention
+  --quant MODE           RoFormer linear weights: f32 (default) or int8 (W8A8 SIMD, ~3.5x less RAM)
+  --fast                 Pareto-optimal fast preset (Kim 12.5% overlap, Mega 10s chunks + 15%
+                         overlap: ~2-3x faster for ~0.04-0.16 dB uSDR)
   --threads T            worker threads (default: all cores)
   --float32              write float32 WAV (default: 16-bit WAV)
   --flac                 write 16-bit FLAC
@@ -73,6 +79,7 @@ struct Args {
     mega_chunk_size: Option<usize>,
     attn_window: Option<usize>,
     quant_int8: bool,
+    fast: bool,
     verbose: bool,
     progress: bool,
     tracks: Vec<PathBuf>,
@@ -98,6 +105,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         mega_chunk_size: None,
         attn_window: None,
         quant_int8: false,
+        fast: false,
         verbose: false,
         progress: true,
         tracks: vec![],
@@ -127,6 +135,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                     _ => return Err(format!("--quant: {q} (int8 or f32)")),
                 }
             }
+            "--fast" => a.fast = true,
             "--threads" | "-j" => a.threads = Some(num(val(&mut it, &arg)?, &arg)? as usize),
             "--float32" => a.format = Format::WavF32,
             "--flac" => a.format = Format::Flac16,
@@ -186,6 +195,35 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         a.chunk_size = a.chunk_size.or(a.mega_chunk_size);
         a.num_overlap = a.num_overlap.or(a.mega_num_overlap);
         a.overlap_ratio = a.overlap_ratio.or(a.mega_overlap_ratio);
+    }
+    if a.fast {
+        match a.name.as_str() {
+            "melroformer" | "chain" => {
+                if a.overlap_ratio.is_none() && a.num_overlap.is_none() {
+                    a.overlap_ratio = Some(0.125);
+                }
+            }
+            "mega" | "mega5" | "megaguitar" => {
+                if a.chunk_size.is_none() {
+                    a.chunk_size = Some(441_000);
+                }
+                if a.overlap_ratio.is_none() && a.num_overlap.is_none() {
+                    a.overlap_ratio = Some(0.15);
+                }
+            }
+            "kimmega" => {
+                if a.overlap_ratio.is_none() && a.num_overlap.is_none() {
+                    a.overlap_ratio = Some(0.125);
+                }
+                if a.mega_chunk_size.is_none() {
+                    a.mega_chunk_size = Some(441_000);
+                }
+                if a.mega_overlap_ratio.is_none() && a.mega_num_overlap.is_none() {
+                    a.mega_overlap_ratio = Some(0.15);
+                }
+            }
+            _ => {}
+        }
     }
     Ok(a)
 }
