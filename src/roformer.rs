@@ -45,7 +45,7 @@ use realfft::RealFftPlanner;
 use realfft::num_complex::Complex;
 use serde::Deserialize;
 
-use crate::ops::{add_assign, exp_g, gelu1_g, sgemm_par, sigmoid_g, simd_fn, MulAdd, SendPtr};
+use crate::ops::{add_assign, exp_g, sgemm_par, sigmoid_g, simd_fn, MulAdd, SendPtr};
 use crate::tensor::Tensor;
 use crate::weights::SafeTensors;
 use crate::Tracer;
@@ -356,23 +356,10 @@ impl Spec {
     }
 }
 
-simd_fn! {
 /// RMSNorm of one row (F.normalize(x) * scale * gamma) into `o`.
+#[inline]
 pub fn rms_norm_row(x: &[f32], o: &mut [f32], scale: f32, gamma: &[f32]) {
-    let mut acc = [0f64; 8];
-    let chunks = x.chunks_exact(8);
-    let rest = chunks.remainder();
-    for c in chunks {
-        for i in 0..8 {
-            acc[i] += c[i] as f64 * c[i] as f64;
-        }
-    }
-    let ss = acc.iter().sum::<f64>() + rest.iter().map(|&v| v as f64 * v as f64).sum::<f64>();
-    let n = (ss.sqrt() as f32).max(1e-12);
-    for i in 0..x.len() {
-        o[i] = (x[i] / n) * scale * gamma[i];
-    }
-}
+    crate::simd::rms_norm_row(x, o, scale, gamma);
 }
 
 /// tanh in f32 (Cephes tanhf: odd polynomial below 0.625, 1 - 2 / (e^2|x| + 1) above), branch-free.
@@ -390,22 +377,16 @@ pub fn tanh_g<F: MulAdd>(x: f32) -> f32 {
     if a < 0.625 { small } else { big }
 }
 
-simd_fn! {
 /// v = tanh(v + b), one row.
+#[inline]
 fn bias_tanh_row(v: &mut [f32], b: &[f32]) {
-    for i in 0..v.len() {
-        v[i] = tanh_g::<F>(v[i] + b[i]);
-    }
-}
+    crate::simd::bias_tanh_row(v, b);
 }
 
-simd_fn! {
 /// v = GELU(v + b), one row.
+#[inline]
 fn bias_gelu_row(v: &mut [f32], b: &[f32]) {
-    for i in 0..v.len() {
-        v[i] = gelu1_g::<F>(v[i] + b[i]);
-    }
-}
+    crate::simd::bias_gelu_row(v, b);
 }
 
 simd_fn! {
@@ -417,42 +398,16 @@ fn residual_bias_row(x: &mut [f32], o: &[f32], b: &[f32]) {
 }
 }
 
-simd_fn! {
 /// GLU of (a + ba, g + bg): o = (a + ba) * sigmoid(g + bg).
+#[inline]
 fn glu_bias_row(o: &mut [f32], a: &[f32], g: &[f32], ba: &[f32], bg: &[f32]) {
-    for i in 0..o.len() {
-        o[i] = (a[i] + ba[i]) * sigmoid_g::<F>(g[i] + bg[i]);
-    }
-}
+    crate::simd::glu_bias_row(o, a, g, ba, bg);
 }
 
-simd_fn! {
-/// exp(scale * row - max) in place (weights below e^-40 set to 0, as ops::softmax_row: they
-/// cannot change a float32 sum and would only cost subnormal arithmetic later), returning
-/// 1 / their sum: the caller scales the attention output row instead of the weights (one pass
-/// fewer; PyTorch's CPU flash attention also normalises at the end).
+/// exp(scale * row - max) in place (weights below e^-40 set to 0), returning 1 / sum.
+#[inline]
 fn softmax_unnorm(row: &mut [f32], scale: f32) -> f32 {
-    // Three simple passes (max, exp, sum): plain loops that the loop vectoriser handles fully;
-    // fusing exp and the f64 sum into one 8-lane loop left the exp scalar on x86-64.
-    let mut m8 = [f32::NEG_INFINITY; 8];
-    let chunks = row.chunks_exact(8);
-    for &s in chunks.remainder() {
-        m8[0] = m8[0].max(s);
-    }
-    for c in chunks {
-        for i in 0..8 {
-            m8[i] = m8[i].max(c[i]);
-        }
-    }
-    let mx = m8.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) * scale;
-    for v in row.iter_mut() {
-        let x = *v * scale - mx;
-        // exp of the clamped value: every lane computes exp, and far below -40 it would give
-        // subnormals (microcode assists); those lanes are 0 anyway.
-        *v = if x < -40.0 { 0.0 } else { exp_g::<F>(x.max(-40.0)) };
-    }
-    (1.0 / crate::ops::sum64(row)) as f32
-}
+    crate::simd::softmax_unnorm(row, scale)
 }
 
 simd_fn! {
@@ -461,16 +416,6 @@ fn exp_pass_row(row: &mut [f32], scale: f32, mx: f32) {
     for v in row.iter_mut() {
         let x = *v * scale - mx;
         *v = if x < -40.0 { 0.0 } else { exp_g::<F>(x.max(-40.0)) };
-    }
-}
-}
-
-simd_fn! {
-/// Attention output of one head scaled by sigmoid(gate + bias), one row.
-fn gate_row(o: &mut [f32], g: f32) {
-    let s = sigmoid_g::<F>(g);
-    for v in o.iter_mut() {
-        *v *= s;
     }
 }
 }
@@ -497,29 +442,50 @@ impl Rope {
         }
         Rope { len, cos, sin }
     }
-
-    /// Rotates the `heads` (head, dim_head) vectors of row `x` at sequence position `p`:
-    /// out = t * cos + rotate_half(t) * sin, rotate_half pairing (2i, 2i+1) -> (-x[2i+1], x[2i]).
-    #[inline]
-    fn apply(&self, x: &mut [f32], p: usize, dim_head: usize) {
-        let h = dim_head / 2;
-        rope_row(x, &self.cos[p * h..(p + 1) * h], &self.sin[p * h..(p + 1) * h]);
-    }
 }
 
-simd_fn! {
-/// One row's heads rotated (see `Rope::apply`): pairs (a, b) -> (a c - b s, b c + a s), each
-/// product rounded, as torch's t * cos + rotate_half(t) * sin.
-fn rope_row(x: &mut [f32], c: &[f32], s: &[f32]) {
-    let h = c.len();
-    for head in x.chunks_exact_mut(2 * h) {
-        for ((pr, &ci), &si) in head.chunks_exact_mut(2).zip(c).zip(s) {
-            let (a, b) = (pr[0], pr[1]);
-            pr[0] = a * ci + -b * si;
-            pr[1] = b * ci + a * si;
+/// Linear weight stored either in FP32 (for BLAS / exact parity), per-row symmetric INT8 (`W8A8`),
+/// or group-32 symmetric INT4 (`W4A8`).
+enum Weight {
+    F32(Vec<f32>),
+    Q8(crate::quant::QMatrix),
+    Q4(crate::quant::Q4Matrix),
+}
+
+impl Weight {
+    fn from_f32(w: Vec<f32>, rows: usize, cols: usize, q8: bool) -> Self {
+        if q8 {
+            Weight::Q8(crate::quant::QMatrix::quantize(&w, rows, cols))
+        } else {
+            Weight::F32(w)
         }
     }
-}
+
+    fn len(&self) -> usize {
+        match self {
+            Weight::F32(v) => v.len(),
+            Weight::Q8(q) => q.rows * q.cols,
+            Weight::Q4(q) => q.rows * q.cols,
+        }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn to_f32(&self) -> Option<std::borrow::Cow<'_, [f32]>> {
+        match self {
+            Weight::F32(v) => Some(std::borrow::Cow::Borrowed(v)),
+            Weight::Q8(q) => Some(std::borrow::Cow::Owned(q.dequantize_f32())),
+            Weight::Q4(_) => None,
+        }
+    }
+
+    #[inline]
+    fn matmul(&self, m: usize, n: usize, k: usize, a: &[f32], out: &mut [f32], qsc: &mut crate::quant::QScratch) {
+        match self {
+            Weight::F32(w) => sgemm_par(m, n, k, a, k, 1, w, 1, k, out, n, false, false),
+            Weight::Q8(q) => q.matmul_f32(&a[..m * k], m, &mut out[..m * n], qsc),
+            Weight::Q4(q) => q.matmul_f32(&a[..m * k], m, &mut out[..m * n], qsc),
+        }
+    }
 }
 
 /// One `Transformer` of depth 1: Attention (RMSNorm, qkv, rotary, attention, gates, to_out),
@@ -527,13 +493,13 @@ fn rope_row(x: &mut [f32], c: &[f32], s: &[f32]) {
 struct Block {
     attn_norm: Vec<f32>,
     /// to_qkv (3 * inner rows: q, k, v, each (head, dim_head)) then to_gates (heads rows).
-    w_qkvg: Vec<f32>,
+    w_qkvg: Weight,
     b_gates: Vec<f32>,
-    w_out: Vec<f32>,
+    w_out: Weight,
     ff_norm: Vec<f32>,
-    w1: Vec<f32>,
+    w1: Weight,
     b1: Vec<f32>,
-    w2: Vec<f32>,
+    w2: Weight,
     b2: Vec<f32>,
     out_norm: Option<Vec<f32>>,
     freqs: Vec<f32>,
@@ -549,7 +515,9 @@ struct Scratch {
     scores: Vec<f32>,
     x: Vec<f32>,
     inv: Vec<f32>,
-    kt: Vec<f32>,
+    qkv_h: Vec<f32>,
+    head_o: Vec<f32>,
+    qsc: crate::quant::QScratch,
 }
 
 fn grow(v: &mut Vec<f32>, n: usize) -> &mut [f32] {
@@ -571,30 +539,204 @@ fn attn_rows() -> usize {
     knob("MR_ATTN_ROWS", &C, 256)
 }
 
+/// Optional half-window (in frames) for local/banded time attention; 0 = full attention.
+/// Set via `set_attn_window` (CLI `--attn-window`) or `MR_ATTN_WINDOW`.
+static ATTN_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+pub fn set_attn_window(w: Option<usize>) {
+    ATTN_WINDOW.store(w.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn attn_window() -> Option<usize> {
+    let v = ATTN_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
+    let w = if v == usize::MAX {
+        let env = std::env::var("MR_ATTN_WINDOW").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        ATTN_WINDOW.store(env, std::sync::atomic::Ordering::Relaxed);
+        env
+    } else {
+        v
+    };
+    (w > 0).then_some(w)
+}
+
+/// Optional W8A8 INT8 quantization for RoFormer linear weights (`--quant int8` or `MR_QUANT=int8`).
+static QUANT_INT8: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn set_quant_int8(on: bool) {
+    QUANT_INT8.store(if on { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn quant_int8() -> bool {
+    let v = QUANT_INT8.load(std::sync::atomic::Ordering::Relaxed);
+    if v == 2 {
+        let on = std::env::var("MR_QUANT").ok().map(|s| s.eq_ignore_ascii_case("int8") || s == "q8").unwrap_or(false);
+        QUANT_INT8.store(if on { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    } else {
+        v == 1
+    }
+}
+
+struct RawStore {
+    f32: std::collections::HashMap<String, (Vec<usize>, Vec<f32>)>,
+    q8: std::collections::HashMap<String, crate::quant::QMatrix>,
+    q4: std::collections::HashMap<String, crate::quant::Q4Matrix>,
+}
+
+impl RawStore {
+    fn from_safetensors(st: &mut SafeTensors) -> Self {
+        let f32 = st.tensors.drain().map(|(k, t)| (k, (t.shape, t.data))).collect();
+        RawStore {
+            f32,
+            q8: std::collections::HashMap::new(),
+            q4: std::collections::HashMap::new(),
+        }
+    }
+
+    fn load_stream(path: &Path, cfg: &Config, q8: bool) -> Result<Self, String> {
+        use crate::weights::RawTensor;
+        let mut store = RawStore {
+            f32: std::collections::HashMap::new(),
+            q8: std::collections::HashMap::new(),
+            q4: std::collections::HashMap::new(),
+        };
+        let mut raw_i8: std::collections::HashMap<String, (Vec<usize>, Vec<i8>)> = std::collections::HashMap::new();
+        let mut raw_u8: std::collections::HashMap<String, (Vec<usize>, Vec<u8>)> = std::collections::HashMap::new();
+        let mut scales: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
+        let last_mask_idx = 2 * (cfg.mask_estimator_linears - 1);
+        SafeTensors::visit_raw(path, |name, shape, payload| {
+            match payload {
+                RawTensor::I8(bytes) => {
+                    raw_i8.insert(name, (shape, bytes));
+                }
+                RawTensor::U8(bytes) => {
+                    raw_u8.insert(name, (shape, bytes));
+                }
+                RawTensor::F32(data) => {
+                    if let Some(base) = name.strip_suffix(".scale") {
+                        scales.insert(base.to_string(), data);
+                        return Ok(());
+                    }
+                    let should_q8 = q8
+                        && shape.len() == 2
+                        && (name.ends_with(".to_qkv.weight")
+                            || name.ends_with(".to_gates.weight")
+                            || name.ends_with(".to_out.0.weight")
+                            || name.ends_with(".net.1.weight")
+                            || name.ends_with(".net.4.weight")
+                            || (name.starts_with("mask_estimators.")
+                                && name.ends_with(".weight")
+                                && name
+                                    .rsplit('.')
+                                    .nth(1)
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .is_some_and(|idx| idx < last_mask_idx)));
+                    if should_q8 {
+                        let qm = crate::quant::QMatrix::quantize(&data, shape[0], shape[1]);
+                        store.q8.insert(name, qm);
+                    } else {
+                        store.f32.insert(name, (shape, data));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        for (name, (shape, data)) in raw_i8 {
+            if shape.len() != 2 {
+                return Err(format!("{name}: expected 2D I8 tensor, got {shape:?}"));
+            }
+            let sc = scales.remove(&name).ok_or_else(|| format!("missing scale tensor {name}.scale"))?;
+            store.q8.insert(name, crate::quant::QMatrix::from_i8(data, sc, shape[0], shape[1]));
+        }
+        for (name, (shape, packed)) in raw_u8 {
+            if shape.len() != 2 {
+                return Err(format!("{name}: expected 2D U8 Q4 tensor, got {shape:?}"));
+            }
+            let (rows, cols) = (shape[0], shape[1] * 2);
+            let sc = scales.remove(&name).ok_or_else(|| format!("missing scale tensor {name}.scale"))?;
+            store.q4.insert(name, crate::quant::Q4Matrix::from_packed(packed, sc, rows, cols));
+        }
+        if !scales.is_empty() {
+            let mut left: Vec<_> = scales.keys().cloned().collect();
+            left.sort();
+            return Err(format!("orphan scale tensors: {left:?}"));
+        }
+        Ok(store)
+    }
+
+    fn take_f32(&mut self, name: &str, expected: &[usize]) -> Result<Vec<f32>, String> {
+        let (shape, data) = self.f32.remove(name).ok_or_else(|| format!("missing weight {name}"))?;
+        if shape != expected {
+            return Err(format!("{name}: shape {shape:?}, expected {expected:?}"));
+        }
+        Ok(data)
+    }
+
+    fn take_weight(&mut self, name: &str, rows: usize, cols: usize, q8: bool) -> Result<Weight, String> {
+        if let Some(q4) = self.q4.remove(name) {
+            if q4.rows != rows || q4.cols != cols {
+                return Err(format!("{name}: Q4 shape [{}, {}], expected [{rows}, {cols}]", q4.rows, q4.cols));
+            }
+            return Ok(Weight::Q4(q4));
+        }
+        if let Some(qm) = self.q8.remove(name) {
+            if qm.rows != rows || qm.cols != cols {
+                return Err(format!("{name}: Q8 shape [{}, {}], expected [{rows}, {cols}]", qm.rows, qm.cols));
+            }
+            return Ok(Weight::Q8(qm));
+        }
+        let data = self.take_f32(name, &[rows, cols])?;
+        Ok(Weight::from_f32(data, rows, cols, q8))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.f32.is_empty() && self.q8.is_empty() && self.q4.is_empty()
+    }
+
+    fn leftover_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.f32.keys().chain(self.q8.keys()).chain(self.q4.keys()).cloned().collect();
+        keys.sort();
+        keys
+    }
+}
+
 impl Block {
-    fn load(st: &mut SafeTensors, p: &str, heads: usize, norm_output: bool) -> Self {
-        let mut t = |n: &str| st.take(&format!("{p}.{n}")).data;
-        let mut w_qkvg = t("layers.0.0.to_qkv.weight");
-        w_qkvg.extend_from_slice(&t("layers.0.0.to_gates.weight"));
+    fn load(st: &mut RawStore, p: &str, dim: usize, heads: usize, dim_head: usize, hidden: usize, norm_output: bool, q8: bool) -> Result<Self, String> {
+        let inner = heads * dim_head;
+        let qkv_name = format!("{p}.layers.0.0.to_qkv.weight");
+        let g_name = format!("{p}.layers.0.0.to_gates.weight");
+        let w_qkvg = if q8 || st.q8.contains_key(&qkv_name) {
+            let w_qkv = st.take_weight(&qkv_name, 3 * inner, dim, true)?;
+            let w_g = st.take_weight(&g_name, heads, dim, true)?;
+            match (w_qkv, w_g) {
+                (Weight::Q8(a), Weight::Q8(b)) => Weight::Q8(a.concat_rows(b)),
+                _ => return Err(format!("{qkv_name}: mixed weight precision in to_qkv/to_gates")),
+            }
+        } else {
+            let mut w = st.take_f32(&qkv_name, &[3 * inner, dim])?;
+            w.extend_from_slice(&st.take_f32(&g_name, &[heads, dim])?);
+            Weight::F32(w)
+        };
         let b = Block {
-            attn_norm: t("layers.0.0.norm.gamma"),
+            attn_norm: st.take_f32(&format!("{p}.layers.0.0.norm.gamma"), &[dim])?,
             w_qkvg,
-            b_gates: t("layers.0.0.to_gates.bias"),
-            w_out: t("layers.0.0.to_out.0.weight"),
-            ff_norm: t("layers.0.1.net.0.gamma"),
-            w1: t("layers.0.1.net.1.weight"),
-            b1: t("layers.0.1.net.1.bias"),
-            w2: t("layers.0.1.net.4.weight"),
-            b2: t("layers.0.1.net.4.bias"),
-            out_norm: norm_output.then(|| t("norm.gamma")),
-            freqs: t("layers.0.0.rotary_embed.freqs"),
+            b_gates: st.take_f32(&format!("{p}.layers.0.0.to_gates.bias"), &[heads])?,
+            w_out: st.take_weight(&format!("{p}.layers.0.0.to_out.0.weight"), dim, inner, q8)?,
+            ff_norm: st.take_f32(&format!("{p}.layers.0.1.net.0.gamma"), &[dim])?,
+            w1: st.take_weight(&format!("{p}.layers.0.1.net.1.weight"), hidden, dim, q8)?,
+            b1: st.take_f32(&format!("{p}.layers.0.1.net.1.bias"), &[hidden])?,
+            w2: st.take_weight(&format!("{p}.layers.0.1.net.4.weight"), dim, hidden, q8)?,
+            b2: st.take_f32(&format!("{p}.layers.0.1.net.4.bias"), &[dim])?,
+            out_norm: if norm_output { Some(st.take_f32(&format!("{p}.norm.gamma"), &[dim])?) } else { None },
+            freqs: st.take_f32(&format!("{p}.layers.0.0.rotary_embed.freqs"), &[dim_head / 2])?,
         };
         assert_eq!(b.b_gates.len(), heads);
-        b
+        Ok(b)
     }
 
     /// x: `nseq` sequences of `len` tokens, (nseq * len, dim) row-major, transformed in place.
-    fn forward(&self, x: &mut [f32], len: usize, rope: &Rope, heads: usize, dim_head: usize, sc: &mut Scratch) {
+    /// `window`: optional half-window for local/banded attention (time transformer only).
+    fn forward(&self, x: &mut [f32], len: usize, rope: &Rope, heads: usize, dim_head: usize, window: Option<usize>, sc: &mut Scratch) {
         let dim = self.attn_norm.len();
         let n = x.len() / dim;
         let inner = heads * dim_head;
@@ -608,78 +750,78 @@ impl Block {
         let big = grow(&mut sc.big, n * wq.max(hidden));
         {
             let _p = prof::gemm(prof::PROJ, n, wq, dim);
-            sgemm_par(n, wq, dim, h, dim, 1, &self.w_qkvg, 1, dim, big, wq, false, false);
-        }
-        {
-            let _p = prof::scope(prof::ROPE);
-            for (r, row) in big.chunks_exact_mut(wq).take(n).enumerate() {
-                let p = r % len;
-                rope.apply(&mut row[..inner], p, dim_head);
-                rope.apply(&mut row[inner..2 * inner], p, dim_head);
-            }
+            self.w_qkvg.matmul(n, wq, dim, h, big, &mut sc.qsc);
         }
         let ao = grow(&mut sc.ao, n * inner);
         let rows = attn_rows();
-        let kt_on = attn_kt();
         let tile = grow(&mut sc.scores, rows.min(len) * len);
+        // One head at a time: 3 * len * dim_head fits in L2 cache (~1.3 MB for Mega 20s)
+        // and stays hot from RoPE/pack straight into QK^T and AV.
+        let qkv_h = grow(&mut sc.qkv_h, 3 * len * dim_head);
+        let (qh, kv_h) = qkv_h.split_at_mut(len * dim_head);
+        let (kh, vh) = kv_h.split_at_mut(len * dim_head);
+        let head_o = grow(&mut sc.head_o, rows.min(len) * dim_head);
         let sm = 1.0 / (dim_head as f32).sqrt();
+        let half_dh = dim_head / 2;
         for s0 in (0..n).step_by(len) {
             for hd in 0..heads {
-                let q = &big[s0 * wq + hd * dim_head..];
-                let k = &big[s0 * wq + inner + hd * dim_head..];
-                let v = &big[s0 * wq + 2 * inner + hd * dim_head..];
-                // K^T of this head, (dim_head, len) contiguous, so the QK^T GEMMs read it in place.
-                let (kb, kb_rs, kb_cs) = if kt_on {
-                    let _p = prof::scope(prof::COPY);
-                    let kt = grow(&mut sc.kt, dim_head * len);
-                    for j in 0..len {
-                        let kr = &k[j * wq..j * wq + dim_head];
-                        for (d, &val) in kr.iter().enumerate() {
-                            kt[d * len + j] = val;
-                        }
+                // Fused RoPE + contiguous packing for this head (3 sequential write streams).
+                {
+                    let _p = prof::scope(prof::ROPE);
+                    let q_off = hd * dim_head;
+                    let k_off = inner + q_off;
+                    let v_off = 2 * inner + q_off;
+                    for p in 0..len {
+                        let base = (s0 + p) * wq;
+                        let dst_off = p * dim_head;
+                        let cos = &rope.cos[p * half_dh..(p + 1) * half_dh];
+                        let sin = &rope.sin[p * half_dh..(p + 1) * half_dh];
+                        crate::simd::rope_copy_head(&big[base + q_off..base + q_off + dim_head], &mut qh[dst_off..dst_off + dim_head], cos, sin);
+                        crate::simd::rope_copy_head(&big[base + k_off..base + k_off + dim_head], &mut kh[dst_off..dst_off + dim_head], cos, sin);
+                        vh[dst_off..dst_off + dim_head].copy_from_slice(&big[base + v_off..base + v_off + dim_head]);
                     }
-                    (&sc.kt[..dim_head * len], len, 1)
-                } else {
-                    (k, 1, wq)
-                };
+                }
+                let bg = self.b_gates[hd];
                 for r0 in (0..len).step_by(rows) {
                     let m = rows.min(len - r0);
-                    let t = &mut tile[..m * len];
+                    let (k_lo, k_hi) = match window {
+                        Some(w) => (r0.saturating_sub(w), (r0 + m + w).min(len)),
+                        None => (0, len),
+                    };
+                    let k_len = k_hi - k_lo;
+                    let t = &mut tile[..m * k_len];
                     {
-                        let _p = prof::gemm(prof::QK, m, len, dim_head);
-                        sgemm_par(m, len, dim_head, &q[r0 * wq..], wq, 1, kb, kb_rs, kb_cs, t, len, false, false);
+                        let _p = prof::gemm(prof::QK, m, k_len, dim_head);
+                        sgemm_par(m, k_len, dim_head, &qh[r0 * dim_head..], dim_head, 1, &kh[k_lo * dim_head..], 1, dim_head, t, k_len, false, false);
                     }
                     let inv = &mut sc.inv;
                     {
                         let _p = prof::scope(prof::SOFTMAX);
                         inv.clear();
-                        inv.extend(t.chunks_exact_mut(len).map(|row| softmax_unnorm(row, sm)));
+                        inv.extend(t.chunks_exact_mut(k_len).map(|row| softmax_unnorm(row, sm)));
                     }
-                    let o = &mut ao[(s0 + r0) * inner + hd * dim_head..];
+                    let ob = &mut head_o[..m * dim_head];
                     {
-                        let _p = prof::gemm(prof::AV, m, dim_head, len);
-                        sgemm_par(m, dim_head, len, t, len, 1, v, wq, 1, o, inner, false, false);
+                        let _p = prof::gemm(prof::AV, m, dim_head, k_len);
+                        sgemm_par(m, dim_head, k_len, t, k_len, 1, &vh[k_lo * dim_head..], dim_head, 1, ob, dim_head, false, false);
                     }
-                    let _p = prof::scope(prof::SOFTMAX);
-                    for (r, &s) in inv.iter().enumerate() {
-                        o[r * inner..r * inner + dim_head].iter_mut().for_each(|x| *x *= s);
+                    // Fused softmax normalisation + per-head sigmoid gate + write to `ao`.
+                    {
+                        let _p = prof::scope(prof::GATES);
+                        for (r, &inv_s) in inv.iter().enumerate() {
+                            let g = big[(s0 + r0 + r) * wq + 3 * inner + hd] + bg;
+                            let scale_g = inv_s * sigmoid_g::<crate::ops::Native>(g);
+                            let dst = &mut ao[(s0 + r0 + r) * inner + hd * dim_head..(s0 + r0 + r) * inner + (hd + 1) * dim_head];
+                            crate::simd::scale_copy(&ob[r * dim_head..(r + 1) * dim_head], dst, scale_g);
+                        }
                     }
-                }
-            }
-        }
-        {
-            let _p = prof::scope(prof::GATES);
-            for (r, row) in ao.chunks_exact_mut(inner).enumerate() {
-                let g = &big[r * wq + 3 * inner..r * wq + 3 * inner + heads];
-                for (hd, o) in row.chunks_exact_mut(dim_head).enumerate() {
-                    gate_row(o, g[hd] + self.b_gates[hd]);
                 }
             }
         }
         let o = grow(&mut sc.o, n * dim);
         {
             let _p = prof::gemm(prof::PROJ, n, dim, inner);
-            sgemm_par(n, dim, inner, ao, inner, 1, &self.w_out, 1, inner, o, dim, false, false);
+            self.w_out.matmul(n, dim, inner, ao, o, &mut sc.qsc);
         }
         {
             let _p = prof::scope(prof::COPY);
@@ -690,7 +832,7 @@ impl Block {
         let f = &mut big[..n * hidden];
         {
             let _p = prof::gemm(prof::FF, n, hidden, dim);
-            sgemm_par(n, hidden, dim, h, dim, 1, &self.w1, 1, dim, f, hidden, false, false);
+            self.w1.matmul(n, hidden, dim, h, f, &mut sc.qsc);
         }
         {
             let _p = prof::scope(prof::ACT);
@@ -698,7 +840,7 @@ impl Block {
         }
         {
             let _p = prof::gemm(prof::FF, n, dim, hidden);
-            sgemm_par(n, dim, hidden, f, hidden, 1, &self.w2, 1, hidden, o, dim, false, false);
+            self.w2.matmul(n, dim, hidden, f, o, &mut sc.qsc);
         }
         {
             let _p = prof::scope(prof::COPY);
@@ -735,7 +877,7 @@ struct BandIn {
 /// Mask estimator MLP for one band: dim -> hidden (-> hidden ...) -> 2 * dim_in, tanh between
 /// the layers, GLU after the last. (weight (out, in), bias) per layer.
 struct BandOut {
-    layers: Vec<(Vec<f32>, Vec<f32>)>,
+    layers: Vec<(Weight, Vec<f32>)>,
 }
 
 /// A RoFormer separator (Kim's Mel-Band RoFormer or a BS-RoFormer; see the module doc).
@@ -747,17 +889,12 @@ pub struct Roformer {
     final_norm: Option<Vec<f32>>,
     /// Per mask head, per band.
     band_out: Vec<Vec<BandOut>>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    metal: Option<crate::metal::MetalStack>,
 }
 
 /// The name this port started with (Kim's model only).
 pub type MelRoformer = Roformer;
-
-/// K transposed per head before the QK^T GEMMs (MR_ATTN_KT=1; off by default: on the runners
-/// the faster QK^T GEMM about paid for the transposes, no more).
-fn attn_kt() -> bool {
-    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *C.get_or_init(|| std::env::var("MR_ATTN_KT").as_deref() == Ok("1"))
-}
 
 /// Frames per frequency-transformer task (60 bands each): fixed, so results do not depend on
 /// the thread count; MR_FREQ_GROUP overrides.
@@ -776,25 +913,25 @@ impl Roformer {
         let model = name.split('-').next().unwrap_or(name).to_string();
         let name = std::env::var(format!("{}_WEIGHTS", model.to_uppercase())).unwrap_or_else(|_| name.to_string());
         let cfg = Config::load(dir.join(format!("{model}.json")))?;
-        let mut st = SafeTensors::load(dir.join(format!("{name}.safetensors")))?;
-        let m = Self::from_weights(cfg, &mut st)?;
-        if !st.tensors.is_empty() {
-            let mut left: Vec<_> = st.tensors.keys().cloned().collect();
-            left.sort();
-            return Err(format!("unused weights: {left:?}"));
+        let q8 = quant_int8();
+        let path = dir.join(format!("{name}.safetensors"));
+        let mut store = RawStore::load_stream(&path, &cfg, q8)?;
+        let m = Self::from_store(cfg, &mut store, q8)?;
+        if !store.is_empty() {
+            return Err(format!("unused weights: {:?}", store.leftover_keys()));
         }
         Ok(m)
     }
 
+    #[allow(dead_code)]
     fn from_weights(cfg: Config, st: &mut SafeTensors) -> Result<Self, String> {
+        let q8 = quant_int8();
+        let mut store = RawStore::from_safetensors(st);
+        Self::from_store(cfg, &mut store, q8)
+    }
+
+    fn from_store(cfg: Config, st: &mut RawStore, q8: bool) -> Result<Self, String> {
         let dim = cfg.dim;
-        let mut need = |name: String, shape: &[usize]| -> Result<Vec<f32>, String> {
-            let t = st.tensors.remove(&name).ok_or_else(|| format!("missing weight {name}"))?;
-            if t.shape != shape {
-                return Err(format!("{name}: shape {:?}, expected {shape:?}", t.shape));
-            }
-            Ok(t.data)
-        };
         let mut band_in = vec![];
         let mut band_out: Vec<Vec<BandOut>> = (0..cfg.num_stems).map(|_| vec![]).collect();
         let hid = cfg.mask_estimator_hidden;
@@ -804,9 +941,9 @@ impl Roformer {
             band_in.push(BandIn {
                 f0: bins[0],
                 nf: bins.len(),
-                gamma: need(format!("{p}.0.gamma"), &[din])?,
-                w: need(format!("{p}.1.weight"), &[dim, din])?,
-                b: need(format!("{p}.1.bias"), &[dim])?,
+                gamma: st.take_f32(&format!("{p}.0.gamma"), &[din])?,
+                w: st.take_f32(&format!("{p}.1.weight"), &[dim, din])?,
+                b: st.take_f32(&format!("{p}.1.bias"), &[dim])?,
             });
             for (h, head) in band_out.iter_mut().enumerate() {
                 let p = format!("mask_estimators.{h}.to_freqs.{b}.0");
@@ -814,17 +951,26 @@ impl Roformer {
                 let layers = (0..nl)
                     .map(|j| {
                         let (o, i) = (if j + 1 == nl { 2 * din } else { hid }, if j == 0 { dim } else { hid });
-                        Ok((need(format!("{p}.{}.weight", 2 * j), &[o, i])?, need(format!("{p}.{}.bias", 2 * j), &[o])?))
+                        // Keep the final mask projection in FP32 for full phase/magnitude precision.
+                        let w = st.take_weight(&format!("{p}.{}.weight", 2 * j), o, i, q8 && j + 1 < nl)?;
+                        let bias = st.take_f32(&format!("{p}.{}.bias", 2 * j), &[o])?;
+                        Ok((w, bias))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 head.push(BandOut { layers });
             }
         }
-        let final_norm = if cfg.final_norm { Some(need("final_norm.gamma".into(), &[dim])?) } else { None };
+        let final_norm = if cfg.final_norm { Some(st.take_f32("final_norm.gamma", &[dim])?) } else { None };
         let no = cfg.transformer_norm_output;
+        let hidden = cfg.ff_mult * dim;
         let layers = (0..cfg.depth)
-            .map(|i| (Block::load(st, &format!("layers.{i}.0"), cfg.heads, no), Block::load(st, &format!("layers.{i}.1"), cfg.heads, no)))
-            .collect::<Vec<_>>();
+            .map(|i| {
+                Ok((
+                    Block::load(st, &format!("layers.{i}.0"), dim, cfg.heads, cfg.dim_head, hidden, no, q8)?,
+                    Block::load(st, &format!("layers.{i}.1"), dim, cfg.heads, cfg.dim_head, hidden, no, q8)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let inner = cfg.heads * cfg.dim_head;
         for (t, f) in &layers {
             for b in [t, f] {
@@ -834,14 +980,72 @@ impl Roformer {
             }
         }
         let spec = Spec::new(cfg.stft_n_fft, cfg.stft_hop_length);
-        Ok(Roformer { cfg, spec, band_in, layers, final_norm, band_out })
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let metal = if q8 {
+            None
+        } else {
+            let m = crate::metal::MetalStack::new(
+                cfg.depth,
+                dim,
+                cfg.heads,
+                cfg.dim_head,
+                hidden,
+                cfg.num_bands,
+                cfg.transformer_norm_output,
+                final_norm.as_deref(),
+            );
+            if let Some(ref m) = m {
+                for (i, (tb, fb)) in layers.iter().enumerate() {
+                    m.set_block(
+                        i,
+                        false,
+                        &tb.attn_norm,
+                        &tb.w_qkvg.to_f32().unwrap(),
+                        &tb.b_gates,
+                        &tb.w_out.to_f32().unwrap(),
+                        &tb.ff_norm,
+                        &tb.w1.to_f32().unwrap(),
+                        &tb.b1,
+                        &tb.w2.to_f32().unwrap(),
+                        &tb.b2,
+                        tb.out_norm.as_deref(),
+                    );
+                    m.set_block(
+                        i,
+                        true,
+                        &fb.attn_norm,
+                        &fb.w_qkvg.to_f32().unwrap(),
+                        &fb.b_gates,
+                        &fb.w_out.to_f32().unwrap(),
+                        &fb.ff_norm,
+                        &fb.w1.to_f32().unwrap(),
+                        &fb.b1,
+                        &fb.w2.to_f32().unwrap(),
+                        &fb.b2,
+                        fb.out_norm.as_deref(),
+                    );
+                }
+            }
+            m
+        };
+        Ok(Roformer {
+            cfg,
+            spec,
+            band_in,
+            layers,
+            final_norm,
+            band_out,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            metal,
+        })
     }
 
     /// Layer i's time transformer on x (band, frame, dim): one task per band.
     fn time_layer(&self, i: usize, x: &mut [f32], frames: usize, rope: &Rope) {
         let (dim, heads, dh) = (self.cfg.dim, self.cfg.heads, self.cfg.dim_head);
+        let win = attn_window();
         prof::part(1);
-        x.par_chunks_mut(frames * dim).for_each_init(Scratch::default, |sc, xb| self.layers[i].0.forward(xb, frames, rope, heads, dh, sc));
+        x.par_chunks_mut(frames * dim).for_each_init(Scratch::default, |sc, xb| self.layers[i].0.forward(xb, frames, rope, heads, dh, win, sc));
     }
 
     /// Layer i's frequency transformer on x (band, frame, dim): tasks of `freq_group()` frames, each
@@ -868,7 +1072,7 @@ impl Roformer {
                     }
                 }
             }
-            fb.forward(l, nb, rope, heads, dh, sc);
+            fb.forward(l, nb, rope, heads, dh, None, sc);
             let _p = prof::scope(prof::COPY);
             for t in 0..gt {
                 for b in 0..nb {
@@ -987,6 +1191,16 @@ impl Roformer {
 
         let rope_t = Rope::new(frames, &self.layers[0].0.freqs);
         let rope_f = Rope::new(nb, &self.layers[0].1.freqs);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if !tr.on() {
+            if let Some(ref m) = self.metal {
+                prof::part(1);
+                let _p = prof::scope(prof::PROJ);
+                if m.run_stack(&mut x, frames, &rope_t.cos, &rope_t.sin, &rope_f.cos, &rope_f.sin, attn_window().unwrap_or(0)) {
+                    return (spec, x, frames);
+                }
+            }
+        }
         for i in 0..self.layers.len() {
             self.time_layer(i, &mut x, frames, &rope_t);
             if tr.on() {
@@ -1023,8 +1237,8 @@ impl Roformer {
             x.par_chunks(frames * dim)
                 .zip(self.band_out[h].par_iter().zip(&self.band_in))
                 .map_init(
-                    || (Vec::new(), Vec::new()),
-                    |(h1, h2), (xb, (bo, bi))| {
+                    || (Vec::new(), Vec::new(), crate::quant::QScratch::default()),
+                    |(h1, h2, qsc), (xb, (bo, bi))| {
                         let hid = bo.layers[0].1.len();
                         let din = 4 * bi.nf;
                         let nl = bo.layers.len();
@@ -1035,7 +1249,7 @@ impl Roformer {
                         let (w, bias) = &bo.layers[0];
                         {
                             let _p = prof::gemm(prof::MASKMLP, frames, hid, dim);
-                            sgemm_par(frames, hid, dim, xb, dim, 1, w, 1, dim, a, hid, false, false);
+                            w.matmul(frames, hid, dim, xb, a, qsc);
                         }
                         {
                             let _p = prof::scope(prof::ACT);
@@ -1044,7 +1258,7 @@ impl Roformer {
                         for (w, bias) in &bo.layers[1..nl - 1] {
                             {
                                 let _p = prof::gemm(prof::MASKMLP, frames, hid, hid);
-                                sgemm_par(frames, hid, hid, a, hid, 1, w, 1, hid, b, hid, false, false);
+                                w.matmul(frames, hid, hid, a, b, qsc);
                             }
                             {
                                 let _p = prof::scope(prof::ACT);
@@ -1056,7 +1270,7 @@ impl Roformer {
                         let o = &mut b[..frames * 2 * din];
                         {
                             let _p = prof::gemm(prof::MASKMLP, frames, 2 * din, hid);
-                            sgemm_par(frames, 2 * din, hid, a, hid, 1, w3, 1, hid, o, 2 * din, false, false);
+                            w3.matmul(frames, 2 * din, hid, a, o, qsc);
                         }
                         let _p = prof::scope(prof::ACT);
                         let mut m = vec![0.0f32; frames * din];
@@ -1157,6 +1371,21 @@ impl Chunking {
         }
         let step = c / num_overlap;
         Ok(Chunking { chunk: c, step, fade: c / 10, border: c - step, msst: cfg.demix == "msst" })
+    }
+
+    /// Fractional overlap in [0.0, 0.9] (e.g. 0.25 = 25% overlap, step = 0.75 * chunk),
+    /// crossfading smoothly across the entire overlap region instead of forcing 50% overlap.
+    pub fn with_overlap_ratio(cfg: &Config, c: usize, overlap_ratio: f32) -> Result<Self, String> {
+        if c <= cfg.stft_n_fft / 2 || c < 10 {
+            return Err(format!("chunk size must be above {} samples", (cfg.stft_n_fft / 2).max(9)));
+        }
+        if !(0.0..=0.9).contains(&overlap_ratio) || !overlap_ratio.is_finite() {
+            return Err("overlap ratio must be in [0.0, 0.9]".into());
+        }
+        let step = (((1.0 - overlap_ratio as f64) * c as f64).round() as usize).clamp(1, c);
+        let overlap_len = c - step;
+        let fade = if overlap_len > 0 { overlap_len.min(c / 2) } else { c / 10 };
+        Ok(Chunking { chunk: c, step, fade, border: overlap_len, msst: cfg.demix == "msst" })
     }
 
     fn padded(&self, len: usize) -> bool {

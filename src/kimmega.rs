@@ -33,8 +33,10 @@ pub const MEGA: &str = "mega";
 pub struct Settings {
     pub kim_chunk: Option<usize>,
     pub kim_overlap: Option<usize>,
+    pub kim_overlap_ratio: Option<f32>,
     pub mega_chunk: Option<usize>,
     pub mega_overlap: Option<usize>,
+    pub mega_overlap_ratio: Option<f32>,
 }
 
 /// What a run needs to know before loading anything: both chunkings and the output stems.
@@ -49,8 +51,16 @@ impl Plan {
     pub fn new(weights: &Path, s: &Settings) -> Result<Self, String> {
         let kc = Config::load(weights.join(format!("{KIM}.json")))?;
         let mc = Config::load(weights.join(format!("{MEGA}.json")))?;
-        let kim = Chunking::with_chunk(&kc, s.kim_chunk.unwrap_or(kc.chunk_size), s.kim_overlap.unwrap_or(kc.num_overlap)).map_err(|e| format!("--chunk-size / --num-overlap (Kim): {e}"))?;
-        let mega = Chunking::with_chunk(&mc, s.mega_chunk.unwrap_or(mc.chunk_size), s.mega_overlap.unwrap_or(mc.num_overlap)).map_err(|e| format!("--mega-chunk-size / --mega-num-overlap: {e}"))?;
+        let kim = match s.kim_overlap_ratio {
+            Some(r) => Chunking::with_overlap_ratio(&kc, s.kim_chunk.unwrap_or(kc.chunk_size), r),
+            None => Chunking::with_chunk(&kc, s.kim_chunk.unwrap_or(kc.chunk_size), s.kim_overlap.unwrap_or(kc.num_overlap)),
+        }
+        .map_err(|e| format!("--chunk-size / --num-overlap / --overlap-ratio (Kim): {e}"))?;
+        let mega = match s.mega_overlap_ratio {
+            Some(r) => Chunking::with_overlap_ratio(&mc, s.mega_chunk.unwrap_or(mc.chunk_size), r),
+            None => Chunking::with_chunk(&mc, s.mega_chunk.unwrap_or(mc.chunk_size), s.mega_overlap.unwrap_or(mc.num_overlap)),
+        }
+        .map_err(|e| format!("--mega-chunk-size / --mega-num-overlap / --mega-overlap-ratio: {e}"))?;
         let mut sources = vec!["vocals".to_string()];
         sources.extend(mc.heads().iter().map(|h| if h == "keys" { "piano".to_string() } else { h.clone() }));
         sources.push("other".into());

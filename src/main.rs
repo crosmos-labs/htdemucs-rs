@@ -41,6 +41,12 @@ options (demucs' names and defaults where they exist):
                          882000 = 20 s; 441000 = 10 s: -0.03 dB guitar for 32% less CPU)
   --mega-num-overlap N   kimmega (and mega / megaguitar): Mega's chunk overlap (default 2; 1 with
                          10 s chunks: -0.12 dB for 69% less CPU)
+  --overlap-ratio F      fractional chunk overlap in [0.0, 0.9] (e.g. 0.125 = 12.5% overlap)
+  --mega-overlap-ratio F kimmega / mega / mega5 / megaguitar: Mega's fractional chunk overlap
+  --attn-window W        optional half-window (STFT frames) for banded time attention
+  --quant MODE           RoFormer linear weights: f32 (default) or int8 (W8A8 SIMD, ~3.5x less RAM)
+  --fast                 Pareto-optimal fast preset (Kim 12.5% overlap, Mega 10s chunks + 15%
+                         overlap: ~2-3x faster for ~0.04-0.16 dB uSDR)
   --threads T            worker threads (default: all cores)
   --float32              write float32 WAV (default: 16-bit WAV)
   --flac                 write 16-bit FLAC
@@ -66,9 +72,14 @@ struct Args {
     average_four: bool,
     own_6s: bool,
     num_overlap: Option<usize>,
+    overlap_ratio: Option<f32>,
     chunk_size: Option<usize>,
     mega_num_overlap: Option<usize>,
+    mega_overlap_ratio: Option<f32>,
     mega_chunk_size: Option<usize>,
+    attn_window: Option<usize>,
+    quant_int8: bool,
+    fast: bool,
     verbose: bool,
     progress: bool,
     tracks: Vec<PathBuf>,
@@ -87,9 +98,14 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         average_four: true,
         own_6s: false,
         num_overlap: None,
+        overlap_ratio: None,
         chunk_size: None,
         mega_num_overlap: None,
+        mega_overlap_ratio: None,
         mega_chunk_size: None,
+        attn_window: None,
+        quant_int8: false,
+        fast: false,
         verbose: false,
         progress: true,
         tracks: vec![],
@@ -105,9 +121,21 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--seed" => a.opts.seed = val(&mut it, &arg)?.parse().map_err(|_| "--seed: not an integer".to_string())?,
             "--overlap" => a.opts.overlap = num(val(&mut it, &arg)?, &arg)? as f32,
             "--num-overlap" => a.num_overlap = Some(num(val(&mut it, &arg)?, &arg)? as usize),
+            "--overlap-ratio" => a.overlap_ratio = Some(num(val(&mut it, &arg)?, &arg)? as f32),
             "--chunk-size" => a.chunk_size = Some(num(val(&mut it, &arg)?, &arg)? as usize),
             "--mega-num-overlap" => a.mega_num_overlap = Some(num(val(&mut it, &arg)?, &arg)? as usize),
+            "--mega-overlap-ratio" => a.mega_overlap_ratio = Some(num(val(&mut it, &arg)?, &arg)? as f32),
             "--mega-chunk-size" => a.mega_chunk_size = Some(num(val(&mut it, &arg)?, &arg)? as usize),
+            "--attn-window" => a.attn_window = Some(num(val(&mut it, &arg)?, &arg)? as usize),
+            "--quant" => {
+                let q = val(&mut it, &arg)?;
+                match q.as_str() {
+                    "int8" | "q8" => a.quant_int8 = true,
+                    "f32" | "fp32" | "none" => a.quant_int8 = false,
+                    _ => return Err(format!("--quant: {q} (int8 or f32)")),
+                }
+            }
+            "--fast" => a.fast = true,
             "--threads" | "-j" => a.threads = Some(num(val(&mut it, &arg)?, &arg)? as usize),
             "--float32" => a.format = Format::WavF32,
             "--flac" => a.format = Format::Flac16,
@@ -152,17 +180,50 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     if a.name == "kim_mega_keys" {
         a.name = "kimmega".into();
     }
-    let mega = ["kimmega", "mega", "megaguitar"].contains(&a.name.as_str());
-    if !mega && (a.mega_chunk_size.is_some() || a.mega_num_overlap.is_some()) {
-        return Err(format!("--mega-chunk-size / --mega-num-overlap: {} has no Mega part", a.name));
+    let mega = ["kimmega", "mega", "mega5", "megaguitar"].contains(&a.name.as_str());
+    if !mega && (a.mega_chunk_size.is_some() || a.mega_num_overlap.is_some() || a.mega_overlap_ratio.is_some()) {
+        return Err(format!("--mega-* options: {} has no Mega part", a.name));
     }
     if a.name != "kimmega" && mega {
-        // -n mega / megaguitar: the Mega options are the model's own.
-        if (a.chunk_size.is_some() && a.mega_chunk_size.is_some()) || (a.num_overlap.is_some() && a.mega_num_overlap.is_some()) {
-            return Err(format!("{}: give --chunk-size / --num-overlap or their --mega- forms, not both", a.name));
+        // -n mega / mega5 / megaguitar: the Mega options are the model's own.
+        if (a.chunk_size.is_some() && a.mega_chunk_size.is_some())
+            || (a.num_overlap.is_some() && a.mega_num_overlap.is_some())
+            || (a.overlap_ratio.is_some() && a.mega_overlap_ratio.is_some())
+        {
+            return Err(format!("{}: give --chunk-size / --num-overlap / --overlap-ratio or their --mega- forms, not both", a.name));
         }
         a.chunk_size = a.chunk_size.or(a.mega_chunk_size);
         a.num_overlap = a.num_overlap.or(a.mega_num_overlap);
+        a.overlap_ratio = a.overlap_ratio.or(a.mega_overlap_ratio);
+    }
+    if a.fast {
+        match a.name.as_str() {
+            "melroformer" | "chain" => {
+                if a.overlap_ratio.is_none() && a.num_overlap.is_none() {
+                    a.overlap_ratio = Some(0.125);
+                }
+            }
+            "mega" | "mega5" | "megaguitar" => {
+                if a.chunk_size.is_none() {
+                    a.chunk_size = Some(441_000);
+                }
+                if a.overlap_ratio.is_none() && a.num_overlap.is_none() {
+                    a.overlap_ratio = Some(0.15);
+                }
+            }
+            "kimmega" => {
+                if a.overlap_ratio.is_none() && a.num_overlap.is_none() {
+                    a.overlap_ratio = Some(0.125);
+                }
+                if a.mega_chunk_size.is_none() {
+                    a.mega_chunk_size = Some(441_000);
+                }
+                if a.mega_overlap_ratio.is_none() && a.mega_num_overlap.is_none() {
+                    a.mega_overlap_ratio = Some(0.15);
+                }
+            }
+            _ => {}
+        }
     }
     Ok(a)
 }
@@ -212,7 +273,13 @@ fn run(a: Args) -> Result<(), String> {
     if let Some(t) = a.threads {
         rayon::ThreadPoolBuilder::new().num_threads(t).build_global().map_err(|e| e.to_string())?;
     }
-    if a.name == "melroformer" || a.name == "megaguitar" || a.name == "mega" {
+    if let Some(w) = a.attn_window {
+        htdemucs::roformer::set_attn_window(Some(w));
+    }
+    if a.quant_int8 {
+        htdemucs::roformer::set_quant_int8(true);
+    }
+    if a.name == "melroformer" || a.name == "megaguitar" || a.name == "mega" || a.name == "mega5" {
         return run_roformer(a);
     }
     if a.name == "chain" {
@@ -358,8 +425,11 @@ fn run_roformer(a: Args) -> Result<(), String> {
     }
     let t0 = Instant::now();
     let model = Roformer::load(&a.weights, &a.name)?;
-    let ch = Chunking::with_chunk(&model.cfg, a.chunk_size.unwrap_or(model.cfg.chunk_size), a.num_overlap.unwrap_or(model.cfg.num_overlap))
-        .map_err(|e| format!("--num-overlap / --chunk-size: {e}"))?;
+    let ch = match a.overlap_ratio {
+        Some(r) => Chunking::with_overlap_ratio(&model.cfg, a.chunk_size.unwrap_or(model.cfg.chunk_size), r),
+        None => Chunking::with_chunk(&model.cfg, a.chunk_size.unwrap_or(model.cfg.chunk_size), a.num_overlap.unwrap_or(model.cfg.num_overlap)),
+    }
+    .map_err(|e| format!("--num-overlap / --overlap-ratio / --chunk-size: {e}"))?;
     let rate = model.cfg.sample_rate as u32;
     for track in &a.tracks {
         let t1 = Instant::now();
@@ -539,7 +609,14 @@ fn run_kimmega(a: Args) -> Result<(), String> {
         return Err("kimmega takes no --shifts / --overlap / --ensemble-* / --clip-mode-4 (see --num-overlap, --mega-chunk-size, --mega-num-overlap)".into());
     }
     let t0 = Instant::now();
-    let settings = Settings { kim_chunk: a.chunk_size, kim_overlap: a.num_overlap, mega_chunk: a.mega_chunk_size, mega_overlap: a.mega_num_overlap };
+    let settings = Settings {
+        kim_chunk: a.chunk_size,
+        kim_overlap: a.num_overlap,
+        kim_overlap_ratio: a.overlap_ratio,
+        mega_chunk: a.mega_chunk_size,
+        mega_overlap: a.mega_num_overlap,
+        mega_overlap_ratio: a.mega_overlap_ratio,
+    };
     let plan = Plan::new(&a.weights, &settings)?;
     let rate = htdemucs::roformer::Config::load(a.weights.join(format!("{}.json", kimmega::KIM)))?.sample_rate as u32;
     for track in &a.tracks {

@@ -296,8 +296,7 @@ pub unsafe fn sgemm_raw(
     prof::gemm_flops(m, n, k);
     #[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "openblas"))]
     {
-        let _ = parallel; // the BLAS manages its own threads
-        unsafe { cblas::sgemm(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate) };
+        unsafe { cblas::sgemm(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate, parallel) };
     }
     // gemm computes dst = alpha * dst + beta * lhs * rhs. It never splits the k dimension across
     // threads, so results do not depend on the thread count.
@@ -336,6 +335,10 @@ mod cblas {
     const ROW_MAJOR: c_int = 101;
     const NO_TRANS: c_int = 111;
     const TRANS: c_int = 112;
+    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    const BLAS_MULTI: c_int = 0;
+    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    const BLAS_SINGLE: c_int = 1;
     #[cfg_attr(all(feature = "accelerate", target_os = "macos"), link(name = "Accelerate", kind = "framework"))]
     #[cfg_attr(feature = "openblas", link(name = "openblas"))]
     unsafe extern "C" {
@@ -343,6 +346,25 @@ mod cblas {
             order: c_int, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: f32,
             a: *const f32, lda: c_int, b: *const f32, ldb: c_int, beta: f32, c: *mut f32, ldc: c_int,
         );
+        #[cfg(all(feature = "accelerate", target_os = "macos"))]
+        fn BLASSetThreading(threading: c_int) -> c_int;
+    }
+
+    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[inline]
+    fn set_threading(parallel: bool) {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        // Respect user override via VECLIB_MAXIMUM_THREADS if set.
+        static STATE: AtomicU8 = AtomicU8::new(0);
+        static HAS_OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HAS_OVERRIDE.get_or_init(|| std::env::var_os("VECLIB_MAXIMUM_THREADS").is_some()) {
+            return;
+        }
+        let want = if parallel { 2 } else { 1 };
+        if STATE.load(Relaxed) != want {
+            STATE.store(want, Relaxed);
+            unsafe { BLASSetThreading(if parallel { BLAS_MULTI } else { BLAS_SINGLE }) };
+        }
     }
 
     /// A strided view with one unit stride as a BLAS (transpose flag, leading dimension).
@@ -358,8 +380,12 @@ mod cblas {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn sgemm(
         m: usize, n: usize, k: usize, a: &[f32], a_rs: usize, a_cs: usize, b: &[f32], b_rs: usize,
-        b_cs: usize, c: *mut f32, c_rs: usize, accumulate: bool,
+        b_cs: usize, c: *mut f32, c_rs: usize, accumulate: bool, parallel: bool,
     ) {
+        #[cfg(all(feature = "accelerate", target_os = "macos"))]
+        set_threading(parallel);
+        #[cfg(not(all(feature = "accelerate", target_os = "macos")))]
+        let _ = parallel;
         let (ta, lda) = layout(a_rs, a_cs, k);
         let (tb, ldb) = layout(b_rs, b_cs, n);
         unsafe {
@@ -1111,12 +1137,9 @@ pub fn gelu(x: &mut [f32]) {
     x.par_chunks_mut(8192).for_each(gelu_slice);
 }
 
-simd_fn! {
+#[inline]
 pub fn gelu_slice(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        *v = gelu1_g::<F>(*v);
-    }
-}
+    crate::simd::gelu_slice(x);
 }
 
 #[inline(always)]
@@ -1184,13 +1207,10 @@ pub fn add_assign(dst: &mut [f32], src: &[f32]) {
 }
 }
 
-simd_fn! {
 /// v = GELU(v + b) over a slice.
+#[inline]
 fn bias_gelu_slice(x: &mut [f32], b: f32) {
-    for v in x.iter_mut() {
-        *v = gelu1_g::<F>(*v + b);
-    }
-}
+    crate::simd::bias_gelu_slice(x, b);
 }
 
 /// x[c, ...] = GELU(x[c, ...] + b[c]) - a convolution's bias and the GELU after it, one pass.
@@ -1246,35 +1266,10 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, heads: usize) -> Tensor {
     Tensor::new(&[nq, c], out)
 }
 
-simd_fn! {
-/// softmax(scale * row), in place. (The max is over eight lanes: max is exact, so any order gives
-/// the same result.)
+/// softmax(scale * row), in place.
+#[inline]
 pub fn softmax_row(row: &mut [f32], scale: f32) {
-    let mut m8 = [f32::NEG_INFINITY; 8];
-    let chunks = row.chunks_exact(8);
-    for &s in chunks.remainder() {
-        m8[0] = m8[0].max(s * scale);
-    }
-    for c in chunks {
-        for i in 0..8 {
-            m8[i] = m8[i].max(c[i] * scale);
-        }
-    }
-    let mx = m8.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-    // Weights below e^-40 (4e-18 of the largest) are set to 0: they cannot change a float32 sum,
-    // and left in they become subnormal after normalisation and in the AV products, which costs
-    // Intel CPUs a microcode assist per operation (attention ran ~6x slower on a Xeon).
-    for s in row.iter_mut() {
-        let x = *s * scale - mx;
-        // exp of the clamped value: once vectorised, every lane computes exp, and far below
-        // -40 it would produce subnormals (microcode assists); those lanes are 0 anyway.
-        *s = if x < -40.0 { 0.0 } else { exp_g::<F>(x.max(-40.0)) };
-    }
-    let inv = (1.0 / sum64(row)) as f32;
-    for s in row.iter_mut() {
-        *s *= inv;
-    }
-}
+    crate::simd::softmax_row(row, scale);
 }
 
 /// Query rows per attention task (see `attention_into`); HTDEMUCS_ATTN_BLOCK overrides (0: the

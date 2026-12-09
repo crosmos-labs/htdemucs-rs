@@ -103,13 +103,10 @@ fn residual_row(x: &mut [f32], o: &[f32], b: &[f32], g: &[f32]) {
 }
 }
 
-simd_fn! {
 /// f = GELU(f + b), one row.
+#[inline]
 fn bias_gelu_row(f: &mut [f32], b: &[f32]) {
-    for i in 0..f.len() {
-        f[i] = crate::ops::gelu1_g::<F>(f[i] + b[i]);
-    }
-}
+    crate::simd::bias_gelu_row(f, b);
 }
 
 /// t + bias per row (for tracing the un-fused values).

@@ -38,9 +38,10 @@ fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-/// One tensor's header entry: name, dtype width (bytes), shape, data byte range.
+/// One tensor's header entry: name, dtype string, dtype width (bytes), shape, data byte range.
 struct Entry {
     name: String,
+    dtype: String,
     width: usize,
     shape: Vec<usize>,
     a: usize,
@@ -48,8 +49,8 @@ struct Entry {
 }
 
 /// Parses and validates the JSON header against `data_len` bytes of tensor data. Entries are
-/// returned in data order.
-fn parse_header(header: &[u8], data_len: usize) -> Result<(Vec<Entry>, HashMap<String, String>), String> {
+/// returned in data order. If `allow_quant` is true, `I8` and `U8` tensors are also accepted.
+fn parse_header(header: &[u8], data_len: usize, allow_quant: bool) -> Result<(Vec<Entry>, HashMap<String, String>), String> {
     let header: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(header).map_err(|e| format!("bad header: {e}"))?;
     let mut metadata = HashMap::new();
     let mut entries = vec![];
@@ -80,13 +81,14 @@ fn parse_header(header: &[u8], data_len: usize) -> Result<(Vec<Entry>, HashMap<S
             "F32" => 4,
             "F16" => 2,
             "F64" => 8,
+            "I8" | "U8" if allow_quant => 1,
             d => return Err(format!("{name}: unsupported dtype {d}")),
         };
         let count = shape.iter().try_fold(1usize, |p, &d| p.checked_mul(d)).ok_or_else(|| bad("shape"))?;
         if b - a != count.checked_mul(width).ok_or_else(|| bad("shape"))? {
             return Err(format!("{name}: {} bytes for shape {shape:?} {dtype}", b - a));
         }
-        entries.push(Entry { name, width, shape, a, b });
+        entries.push(Entry { name, dtype, width, shape, a, b });
     }
     entries.sort_by_key(|e| e.a);
     Ok((entries, metadata))
@@ -100,7 +102,76 @@ fn decode(raw: &[u8], width: usize) -> Vec<f32> {
     }
 }
 
+/// Decoded tensor payload yielded by `SafeTensors::visit_raw`.
+pub enum RawTensor {
+    F32(Vec<f32>),
+    I8(Vec<i8>),
+    U8(Vec<u8>),
+}
+
 impl SafeTensors {
+    /// Streams a safetensors file tensor by tensor, supporting `F32`, `F16`, `F64`, plus
+    /// pre-quantized `I8` (Q8) and `U8` (packed Q4) tensors without decoding everything to f32.
+    pub fn visit_raw<F>(path: impl AsRef<Path>, mut f: F) -> Result<(), String>
+    where
+        F: FnMut(String, Vec<usize>, RawTensor) -> Result<(), String>,
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = path.as_ref();
+        let ctx = |e: String| format!("{}: {e}", path.display());
+        let mut file = std::fs::File::open(path).map_err(|e| ctx(e.to_string()))?;
+        let size = file.metadata().map_err(|e| ctx(e.to_string()))?.len() as usize;
+        let mut h8 = [0u8; 8];
+        file.read_exact(&mut h8).map_err(|_| ctx("truncated: no header length".into()))?;
+        let n = u64::from_le_bytes(h8);
+        let end = usize::try_from(n).ok().and_then(|n| n.checked_add(8)).filter(|&e| e <= size).ok_or_else(|| ctx("truncated: header runs past the end".into()))?;
+        let mut header = vec![0u8; end - 8];
+        file.read_exact(&mut header).map_err(|e| ctx(e.to_string()))?;
+        let (entries, _) = parse_header(&header, size - end, true).map_err(ctx)?;
+        let mut raw = vec![];
+        for e in entries {
+            raw.resize(e.b - e.a, 0);
+            file.seek(SeekFrom::Start((end + e.a) as u64)).map_err(|e| ctx(e.to_string()))?;
+            file.read_exact(&mut raw).map_err(|e| ctx(e.to_string()))?;
+            let payload = match e.dtype.as_str() {
+                "I8" => RawTensor::I8(raw.iter().map(|&b| b as i8).collect()),
+                "U8" => RawTensor::U8(raw.clone()),
+                _ => RawTensor::F32(decode(&raw, e.width)),
+            };
+            f(e.name, e.shape, payload)?;
+        }
+        Ok(())
+    }
+
+    /// Streams a safetensors file tensor by tensor into `f(name, shape, data)`, keeping only one
+    /// tensor's raw bytes and decoded floats live at a time.
+    pub fn visit<F>(path: impl AsRef<Path>, mut f: F) -> Result<(), String>
+    where
+        F: FnMut(String, Vec<usize>, Vec<f32>) -> Result<(), String>,
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = path.as_ref();
+        let ctx = |e: String| format!("{}: {e}", path.display());
+        let mut file = std::fs::File::open(path).map_err(|e| ctx(e.to_string()))?;
+        let size = file.metadata().map_err(|e| ctx(e.to_string()))?.len() as usize;
+        let mut h8 = [0u8; 8];
+        file.read_exact(&mut h8).map_err(|_| ctx("truncated: no header length".into()))?;
+        let n = u64::from_le_bytes(h8);
+        let end = usize::try_from(n).ok().and_then(|n| n.checked_add(8)).filter(|&e| e <= size).ok_or_else(|| ctx("truncated: header runs past the end".into()))?;
+        let mut header = vec![0u8; end - 8];
+        file.read_exact(&mut header).map_err(|e| ctx(e.to_string()))?;
+        let (entries, _) = parse_header(&header, size - end, false).map_err(ctx)?;
+        let mut raw = vec![];
+        for e in entries {
+            raw.resize(e.b - e.a, 0);
+            file.seek(SeekFrom::Start((end + e.a) as u64)).map_err(|e| ctx(e.to_string()))?;
+            file.read_exact(&mut raw).map_err(|e| ctx(e.to_string()))?;
+            let data = decode(&raw, e.width);
+            f(e.name, e.shape, data)?;
+        }
+        Ok(())
+    }
+
     /// Reads a safetensors file tensor by tensor (peak memory: the tensors plus one tensor's
     /// raw bytes, not a copy of the whole file).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
@@ -115,7 +186,7 @@ impl SafeTensors {
         let end = usize::try_from(n).ok().and_then(|n| n.checked_add(8)).filter(|&e| e <= size).ok_or_else(|| ctx("truncated: header runs past the end".into()))?;
         let mut header = vec![0u8; end - 8];
         f.read_exact(&mut header).map_err(|e| ctx(e.to_string()))?;
-        let (entries, metadata) = parse_header(&header, size - end).map_err(ctx)?;
+        let (entries, metadata) = parse_header(&header, size - end, false).map_err(ctx)?;
         let mut tensors = HashMap::new();
         let mut raw = vec![];
         for e in &entries {
@@ -133,7 +204,7 @@ impl SafeTensors {
         let n = bytes.get(..8).map(|h| u64::from_le_bytes(h.try_into().unwrap())).ok_or("truncated: no header length")?;
         let end = usize::try_from(n).ok().and_then(|n| n.checked_add(8)).filter(|&e| e <= bytes.len()).ok_or("truncated: header runs past the end")?;
         let data = &bytes[end..];
-        let (entries, metadata) = parse_header(&bytes[8..end], data.len())?;
+        let (entries, metadata) = parse_header(&bytes[8..end], data.len(), false)?;
         let tensors = entries.iter().map(|e| (e.name.clone(), Tensor::new(&e.shape, decode(&data[e.a..e.b], e.width)))).collect();
         Ok(SafeTensors { tensors, metadata, order: entries.into_iter().map(|e| e.name).collect() })
     }
